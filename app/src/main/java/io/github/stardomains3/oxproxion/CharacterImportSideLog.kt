@@ -108,14 +108,16 @@ internal object CharacterImportSideLog {
         )
         // A character deleted before this import left a tombstone mapping its export key
         // to the dead row id its chats still point at. Reattach those chats here, inside
-        // the resume, so a kill afterwards cannot strand them: the tombstone is taken
-        // (removed) on first use, and a second run finds nothing to do but correct work.
+        // the resume, so a kill afterwards cannot strand them: peek first, remap, and
+        // only then consume the tombstone - a kill between remap and take re-runs the
+        // (already applied) remap harmlessly on the next launch.
         for (note in accepted) {
             val key = note.exportKey.takeIf { it.isNotBlank() } ?: continue
-            val oldId = prefs.takeDeletedRpCharacterId(key) ?: continue
+            val oldId = prefs.peekDeletedRpCharacterId(key) ?: continue
             if (oldId != note.id) {
                 db.chatDao().remapSessionCharacterId(oldId, note.id)
             }
+            prefs.takeDeletedRpCharacterId(key)
         }
         if (!saved) {
             Log.e(TAG, "Imported character notes are still waiting")

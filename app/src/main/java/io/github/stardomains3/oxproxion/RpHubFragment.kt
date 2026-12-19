@@ -483,16 +483,20 @@ class RpHubFragment : Fragment() {
                     carried.filter { it.id !in freshIds } + fresh,
                 )
             }
+            // The resume reattaches a deleted character's sessions and consumes its
+            // tombstone, so capture the pairings first: the ViewModel fixups below (live
+            // preserved/active ids, greeting) still need to know which rows remapped.
+            val tombstones = imported.filter { it.isNew && it.exportKey.isNotBlank() }
+                .mapNotNull { row ->
+                    prefs.peekDeletedRpCharacterId(row.exportKey)?.let { oldId -> row.id to oldId }
+                }
             val db = AppDatabase.getDatabase(app)
             if (!CharacterImportSideLog.resume(app, db)) {
                 android.util.Log.e("RpHub", "Imported character notes could not be saved; will retry next launch")
             }
-            imported.forEach { row ->
-                if (row.isNew && row.exportKey.isNotBlank()) {
-                    val oldId = prefs.takeDeletedRpCharacterId(row.exportKey)
-                    if (oldId != null && oldId != row.id) {
-                        chatViewModel.remappingCharacterSessions(oldId, row.id)
-                    }
+            tombstones.forEach { (newId, oldId) ->
+                if (oldId != newId) {
+                    chatViewModel.remappingCharacterSessions(oldId, newId)
                 }
             }
             chatViewModel.refreshActiveRpCharacter()

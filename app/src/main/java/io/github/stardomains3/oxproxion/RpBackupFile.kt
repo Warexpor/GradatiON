@@ -11,6 +11,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.util.zip.ZipEntry
+import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.cancellation.CancellationException
@@ -103,36 +104,23 @@ internal class RpBackupFile(
             zip.putTextEntry(LOREBOOKS_ENTRY) { RpBackupWriter.writeLorebooks(it, loreExports) }
 
             // Portraits and wallpapers as binary entries, by position in characters.json:
-            // the encoding is the existing capped one, without another Base64 layer. The
-            // encode result is kept per character because it distinguishes "removed" ("")
-            // from "torn, cannot carry" (null) in the JSON below.
-            val avatarEncoded = characters.map { RpAvatarStorage.encodeAvatarBase64(app, it.id) }
-            val wallpaperEncoded = characters.map { character ->
-                RpWallpaperBackup.encode(
-                    BackgroundPhoto.file(app, BackgroundPhoto.slotForCharacter(character.id)),
-                )
-            }
-            val avatarWritten = BooleanArray(characters.size)
-            val wallpaperWritten = BooleanArray(characters.size)
-            characters.forEachIndexed { index, _ ->
-                avatarEncoded[index]?.takeIf { it.isNotEmpty() }
-                    ?.let { encoded -> runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull() }
-                    ?.let { bytes ->
-                        if (bytes.isNotEmpty()) {
-                            zip.putBytesEntry("photos/avatars/${index.padded()}.jpg", bytes)
-                            photos++
-                            avatarWritten[index] = true
-                        }
-                    }
-                wallpaperEncoded[index]?.takeIf { it.isNotEmpty() }
-                    ?.let { encoded -> runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull() }
-                    ?.let { bytes ->
-                        if (bytes.isNotEmpty()) {
-                            zip.putBytesEntry("photos/wallpapers/${index.padded()}.jpg", bytes)
-                            photos++
-                            wallpaperWritten[index] = true
-                        }
-                    }
+            // the encoding is the existing capped one, without another Base64 layer.
+            // Encoded per character and written at once: retaining every encoding until
+            // characters.json would hold the whole picture library in memory. Only the
+            // JSON field outcome is kept ("removed" vs torn vs carried-as-entry).
+            val avatarJson = mutableListOf<String?>()
+            val wallpaperJson = mutableListOf<String?>()
+            characters.forEachIndexed { index, character ->
+                avatarJson += zip.putPictureEntry(
+                    "photos/avatars/${index.padded()}.jpg",
+                    RpAvatarStorage.encodeAvatarBase64(app, character.id),
+                ) { photos++ }
+                wallpaperJson += zip.putPictureEntry(
+                    "photos/wallpapers/${index.padded()}.jpg",
+                    RpWallpaperBackup.encode(
+                        BackgroundPhoto.file(app, BackgroundPhoto.slotForCharacter(character.id)),
+                    ),
+                ) { photos++ }
             }
 
             val exports = characters.mapIndexed { index, c ->
@@ -150,7 +138,7 @@ internal class RpBackupFile(
                     // A written binary entry carries the picture, so the field is null.
                     // No entry keeps the encode result: "" (removed) clears on merge,
                     // null (torn) leaves the local picture alone.
-                    avatarBase64 = if (avatarWritten[index]) null else avatarEncoded[index],
+                    avatarBase64 = avatarJson[index],
                     photoUri = null,
                     memory = prefs.getRpMemory(c.id),
                     layout = prefs.getRpLayout(c.id),
@@ -160,7 +148,7 @@ internal class RpBackupFile(
                     lorebookName = prefs.getRpLorebookId(c.id)?.let { loreNameById[it] }
                         ?: prefs.getPendingRpLorebookName(c.id)
                         ?: "",
-                    wallpaperBase64 = if (wallpaperWritten[index]) null else wallpaperEncoded[index],
+                    wallpaperBase64 = wallpaperJson[index],
                     personaChoice = prefs.getRpPersonaFor(c.id),
                     showPersona = prefs.isRpShowPersona(c.id),
                 )
@@ -318,10 +306,8 @@ internal class RpBackupFile(
             RpCharacterPrefsBackup.bindPending(prefs, rp.getAllLorebooksOnce())
         }
 
-        val restoredPhotoBytes = restorePersonaPhotoFiles(zip) + restoreScenePhotoFiles(zip)
-        if (restoredPhotoBytes > MAX_ZIP_BYTES) {
-            throw RpBackupException(RpBackupException.Kind.TooLarge, MAX_ZIP_BYTES)
-        }
+        val personaBytes = restorePersonaPhotoFiles(zip, alreadyWritten = 0L)
+        restoreScenePhotoFiles(zip, alreadyWritten = personaBytes)
 
         val characterCount = importCharactersBatched(zip)
 
@@ -385,7 +371,9 @@ internal class RpBackupFile(
         val all = readCharacters(zip)
         if (all.isEmpty()) return 0
         var carried = CharacterImportSideLog.read(CharacterImportSideLog.file(app)).orEmpty()
-        val allRows = mutableListOf<ImportedCharacter>()
+        // Only ids are kept: an ImportedCharacter carries its folded Base64 pictures, and
+        // retaining them all is exactly the memory the batches exist to bound.
+        val importedIds = mutableSetOf<Long>()
         var batch = mutableListOf<RpCharacterExport>()
         var batchBytes = 0L
 
@@ -399,7 +387,7 @@ internal class RpBackupFile(
                     carried.filter { it.id !in freshIds } + fresh,
                 )
             }
-            allRows += rows
+            rows.mapTo(importedIds) { it.id }
             if (!CharacterImportSideLog.resume(app, AppDatabase.getDatabase(app))) {
                 Log.e("RpBackupFile", "Imported character notes could not be saved; will retry next launch")
             }
@@ -416,7 +404,7 @@ internal class RpBackupFile(
             batchBytes += bytes
         }
         flush()
-        return RpImportRules.importedCharacterCount(allRows)
+        return importedIds.size
     }
 
     /** One character with its binary picture entries folded back into the Base64 fields the
@@ -496,22 +484,8 @@ internal class RpBackupFile(
      *  with no next-launch retry (re-importing to retry would duplicate every chat). */
     private fun applyPersonasBackup(zip: ZipFile) {
         val backup = readPersonas(zip) ?: return
-        // Presets union by name, existing copies kept, the library's cap of 12 respected.
-        val mergedPresets = if (backup.presets.isEmpty()) {
-            null
-        } else {
-            val existing = prefs.getRpPersonaPresets()
-            val have = existing.map { it.name.trim() }.toMutableSet()
-            val merged = existing.toMutableList()
-            for (preset in backup.presets) {
-                if (merged.size >= 12) break
-                if (!have.add(preset.name.trim())) continue
-                merged += preset
-            }
-            merged
-        }
         val saved = prefs.applyRpBackupLlmBlock(
-            presets = mergedPresets,
+            incomingPresets = backup.presets.takeIf { it.isNotEmpty() },
             choice = backup.llmChoice,
             memory = backup.llmMemory,
             layout = backup.llmLayout?.takeIf { it in RP_LAYOUTS },
@@ -588,8 +562,9 @@ internal class RpBackupFile(
 
     // -- Photo files ---------------------------------------------------------------------------
 
-    /** Bytes actually written, so the caller can bound restored photos in aggregate. */
-    private fun restorePersonaPhotoFiles(zip: ZipFile): Long {
+    /** Bytes actually written. The aggregate cap is enforced while writing, not after:
+     *  a post-hoc check would let a crafted ZIP fill the disk first. */
+    private fun restorePersonaPhotoFiles(zip: ZipFile, alreadyWritten: Long): Long {
         var written = 0L
         for (entry in zip.entries().toList()) {
             val name = entry.name.removePrefix("photos/personas/")
@@ -601,12 +576,15 @@ internal class RpBackupFile(
             if (ScenePhoto.completeJpeg(bytes)) {
                 runCatching { ScenePhoto.writeAtomically(dest, bytes) }
                 written += bytes.size
+                if (alreadyWritten + written > MAX_ZIP_BYTES) {
+                    throw RpBackupException(RpBackupException.Kind.TooLarge, MAX_ZIP_BYTES)
+                }
             }
         }
         return written
     }
 
-    private fun restoreScenePhotoFiles(zip: ZipFile): Long {
+    private fun restoreScenePhotoFiles(zip: ZipFile, alreadyWritten: Long): Long {
         var written = 0L
         val dir = ScenePhoto.sceneDir(app)
         for (entry in zip.entries().toList()) {
@@ -620,6 +598,9 @@ internal class RpBackupFile(
             if (ScenePhoto.completeJpeg(bytes)) {
                 runCatching { ScenePhoto.writeAtomically(dest, bytes) }
                 written += bytes.size
+                if (alreadyWritten + written > MAX_ZIP_BYTES) {
+                    throw RpBackupException(RpBackupException.Kind.TooLarge, MAX_ZIP_BYTES)
+                }
             }
         }
         return written
@@ -648,6 +629,8 @@ internal class RpBackupFile(
             readEntryBytes(zip, entry, MAX_JSON_ENTRY_BYTES)
         } catch (e: ImportBounds.TooLarge) {
             throw RpBackupException(RpBackupException.Kind.TooLarge, e.limitBytes.toLong())
+        } catch (e: ZipException) {
+            throw RpBackupException(RpBackupException.Kind.BadFormat)
         }
         return runCatching {
             json.decodeFromString<RpLorebookBackup>(ImportBounds.decode(bytes)).lorebooks
@@ -660,6 +643,8 @@ internal class RpBackupFile(
             readEntryBytes(zip, entry, MAX_JSON_ENTRY_BYTES)
         } catch (e: ImportBounds.TooLarge) {
             throw RpBackupException(RpBackupException.Kind.TooLarge, e.limitBytes.toLong())
+        } catch (e: ZipException) {
+            throw RpBackupException(RpBackupException.Kind.BadFormat)
         }
         return runCatching {
             json.decodeFromString<RpCharacterBackup>(ImportBounds.decode(bytes)).characters
@@ -741,6 +726,24 @@ private fun ZipOutputStream.putFileEntry(name: String, file: File, maxBytes: Int
     file.inputStream().buffered().use { it.copyTo(this) }
     closeEntry()
     return true
+}
+
+/**
+ * Writes one encoded picture as a binary entry and returns the JSON field for it: null
+ * when the entry carries the picture (or the picture is torn and leaves the local copy
+ * alone), "" when there was no picture to carry (removed, which merge-import clears).
+ */
+private fun ZipOutputStream.putPictureEntry(
+    name: String,
+    encoded: String?,
+    onWritten: () -> Unit,
+): String? {
+    if (encoded.isNullOrEmpty()) return encoded
+    val bytes = runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
+    if (bytes == null || bytes.isEmpty()) return null
+    putBytesEntry(name, bytes)
+    onWritten()
+    return null
 }
 
 private fun ZipOutputStream.putBytesEntry(name: String, bytes: ByteArray) {

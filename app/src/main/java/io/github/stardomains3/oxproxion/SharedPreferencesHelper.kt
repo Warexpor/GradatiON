@@ -1056,7 +1056,7 @@ class SharedPreferencesHelper(context: Context) {
      * Persona text is capped and its photo name validated, as in [writeCharacterBackupFields].
      */
     internal fun applyRpBackupLlmBlock(
-        presets: List<RpPersonaPreset>?,
+        incomingPresets: List<RpPersonaPreset>?,
         choice: RpPersonaChoice?,
         memory: String?,
         layout: String?,
@@ -1064,15 +1064,21 @@ class SharedPreferencesHelper(context: Context) {
         showPersona: Boolean?,
     ): Boolean {
         val editor = mainPrefs.edit()
-        if (presets != null) {
-            val safe = presets.take(12).map { preset ->
-                preset.copy(
+        if (incomingPresets != null) {
+            // Union by name, existing copies kept verbatim; only incoming rows are
+            // sanitized and capped, and the library's cap of 12 is respected.
+            val merged = getRpPersonaPresets().toMutableList()
+            val have = merged.map { it.name.trim() }.toMutableSet()
+            for (preset in incomingPresets) {
+                if (merged.size >= 12) break
+                if (!have.add(preset.name.trim())) continue
+                merged += preset.copy(
                     name = preset.name.take(200),
                     description = preset.description.take(RpPromptEngine.MEMORY_MAX_CHARS),
                     photo = preset.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) },
                 )
             }
-            editor.putString(KEY_RP_PERSONA_PRESETS, json.encodeToString(safe))
+            editor.putString(KEY_RP_PERSONA_PRESETS, json.encodeToString(merged))
         }
         if (choice != null) {
             val safe = choice.copy(
@@ -2100,6 +2106,13 @@ class SharedPreferencesHelper(context: Context) {
         val map = getDeletedRpCharacterRemap().toMutableMap()
         map[exportKey] = oldId
         putStoredJson<Map<String, Long>>(KEY_RP_DELETED_CHAR_REMAP, map)
+    }
+
+    /** The dead row id a deleted character's export key points at, without consuming it.
+     *  The remap consumes it only after the sessions have actually been repointed. */
+    internal fun peekDeletedRpCharacterId(exportKey: String): Long? {
+        if (exportKey.isBlank()) return null
+        return getDeletedRpCharacterRemap()[exportKey]
     }
 
     fun takeDeletedRpCharacterId(exportKey: String): Long? {

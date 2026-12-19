@@ -39,6 +39,7 @@ object GrokConfirmDialog {
             actionButton.background = ContextCompat.getDrawable(context, R.drawable.bg_glass_button)
         }
 
+        var resolved = false
         val secondaryButton = sheet.findViewById<MaterialButton>(R.id.confirmSecondary)
         if (secondaryText != null) {
             secondaryButton.visibility = android.view.View.VISIBLE
@@ -47,6 +48,7 @@ object GrokConfirmDialog {
                 secondaryButton.setTextColor(ContextCompat.getColor(context, R.color.delete_action))
             }
             secondaryButton.setOnClickListener {
+                resolved = true
                 dialog.dismiss()
                 onSecondary?.invoke()
             }
@@ -59,12 +61,19 @@ object GrokConfirmDialog {
         val cancelButton = sheet.findViewById<MaterialButton>(R.id.confirmCancel)
         if (cancelText != null) cancelButton.text = cancelText
         cancelButton.setOnClickListener {
+            resolved = true
             dialog.dismiss()
             onCancel?.invoke()
         }
         actionButton.setOnClickListener {
+            resolved = true
             dialog.dismiss()
             onConfirm()
+        }
+        // Back or tap-outside dismisses without either button: that is a cancel too,
+        // and callers holding state behind the dialog must hear about it.
+        dialog.setOnDismissListener {
+            if (!resolved) onCancel?.invoke()
         }
 
         dialog.setView(sheet)

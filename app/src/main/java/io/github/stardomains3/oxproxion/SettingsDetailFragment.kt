@@ -197,7 +197,7 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
     private fun rpBackupNeedsConfirm(scan: RpBackupScan): Boolean =
         scan.charactersOverwrite > 0 || scan.lorebooksOverwrite > 0 || scan.llmOverwrite
 
-    private fun showRpBackupConfirm() {
+    private fun showRpBackupConfirm(rescanAttempt: Int = 0) {
         val scan = savedChatsViewModel.pendingRpBackupScan ?: return
         if (!isAdded) return
         setRpBackupBusy(true)
@@ -220,7 +220,7 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
             confirmText = getString(R.string.rp_backup_import_confirm),
             onConfirm = {
                 val uri = savedChatsViewModel.pendingRpBackupUri
-                if (uri != null) runRpBackupImport(uri, scan) else setRpBackupBusy(false)
+                if (uri != null) runRpBackupImport(uri, scan, rescanAttempt) else setRpBackupBusy(false)
             },
             onCancel = {
                 clearPendingRpBackup()
@@ -237,7 +237,7 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
         showRpBackupConfirm()
     }
 
-    private fun runRpBackupImport(uri: Uri, confirmed: RpBackupScan) {
+    private fun runRpBackupImport(uri: Uri, confirmed: RpBackupScan, rescanAttempt: Int = 0) {
         viewLifecycleOwner.lifecycleScope.launch {
             // The document may have changed while the confirmation was up. Re-scan and
             // re-ask instead of importing different counts than the ones confirmed.
@@ -265,7 +265,17 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
             ) {
                 savedChatsViewModel.pendingRpBackupScan = fresh
                 if (isAdded) {
-                    if (rpBackupNeedsConfirm(fresh)) showRpBackupConfirm() else runRpBackupImport(uri, fresh)
+                    when {
+                        rpBackupNeedsConfirm(fresh) -> showRpBackupConfirm(rescanAttempt + 1)
+                        // A document mutating under every re-scan would loop forever;
+                        // after a few rounds, fail the import instead.
+                        rescanAttempt >= 2 -> {
+                            GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+                            clearPendingRpBackup()
+                            setRpBackupBusy(false)
+                        }
+                        else -> runRpBackupImport(uri, fresh, rescanAttempt + 1)
+                    }
                 }
                 return@launch
             }

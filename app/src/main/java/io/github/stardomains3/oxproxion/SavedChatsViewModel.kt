@@ -280,11 +280,14 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
     internal var pendingRpBackupUri: Uri? = null
     internal var pendingRpBackupScan: RpBackupScan? = null
 
-    /** Whether a roleplay backup would hold anything. */
+    /** Whether a roleplay backup would hold anything, LLM-mode block included. */
     suspend fun hasRpBackupData(): Boolean = withContext(Dispatchers.IO) {
+        val prefs = SharedPreferencesHelper(getApplication())
         rpRepository.getAllCharactersOnce().isNotEmpty() ||
             rpRepository.getAllLorebooksOnce().isNotEmpty() ||
-            SharedPreferencesHelper(getApplication()).getRpPersonaPresets().isNotEmpty() ||
+            prefs.getRpPersonaPresets().isNotEmpty() ||
+            prefs.getRpPersonaFor(null) != null ||
+            prefs.getRpMemory(null).isNotBlank() ||
             repository.getAllSessionsOnce().any { it.mode == ChatMode.RP.storageValue }
     }
 
