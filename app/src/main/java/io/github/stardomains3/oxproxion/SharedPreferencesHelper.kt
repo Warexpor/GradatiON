@@ -1038,13 +1038,62 @@ class SharedPreferencesHelper(context: Context) {
         }
         if (personaChoice != null) {
             // A backup is untrusted: a photo name that is not one of ours is dropped,
-            // never followed out of the persona folder.
+            // never followed out of the persona folder, and the text is capped like the
+            // Memory note, since the description is read into every prompt.
             val safe = personaChoice.copy(
+                name = personaChoice.name.take(200),
+                description = personaChoice.description.take(RpPromptEngine.MEMORY_MAX_CHARS),
                 photo = personaChoice.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) },
             )
             editor.putString(rpPersonaKey(characterId), json.encodeToString(safe))
         }
         if (showPersona != null) editor.putBoolean("rp_show_persona_$characterId", showPersona)
+    }
+
+    /**
+     * The LLM-mode block of a roleplay backup (presets plus the no-character persona,
+     * memory, layout, voice and show-persona), in one commit. Null leaves a value alone.
+     * Persona text is capped and its photo name validated, as in [writeCharacterBackupFields].
+     */
+    internal fun applyRpBackupLlmBlock(
+        presets: List<RpPersonaPreset>?,
+        choice: RpPersonaChoice?,
+        memory: String?,
+        layout: String?,
+        voice: RpVoice?,
+        showPersona: Boolean?,
+    ): Boolean {
+        val editor = mainPrefs.edit()
+        if (presets != null) {
+            val safe = presets.take(12).map { preset ->
+                preset.copy(
+                    name = preset.name.take(200),
+                    description = preset.description.take(RpPromptEngine.MEMORY_MAX_CHARS),
+                    photo = preset.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) },
+                )
+            }
+            editor.putString(KEY_RP_PERSONA_PRESETS, json.encodeToString(safe))
+        }
+        if (choice != null) {
+            val safe = choice.copy(
+                name = choice.name.take(200),
+                description = choice.description.take(RpPromptEngine.MEMORY_MAX_CHARS),
+                photo = choice.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) },
+            )
+            editor.putString(rpPersonaKey(null), json.encodeToString(safe))
+        }
+        if (memory != null) {
+            val trimmed = memory.trim().take(RpPromptEngine.MEMORY_MAX_CHARS)
+            if (trimmed.isBlank()) editor.remove(rpMemoryKey(null)) else editor.putString(rpMemoryKey(null), trimmed)
+        }
+        if (layout != null) editor.putString("rp_layout_llm", layout)
+        if (voice != null) {
+            if (voice.name == null) editor.remove("rp_voice_llm") else editor.putString("rp_voice_llm", voice.name)
+            editor.putFloat("rp_voice_pitch_llm", voice.pitch)
+            editor.putFloat("rp_voice_rate_llm", voice.rate)
+        }
+        if (showPersona != null) editor.putBoolean("rp_show_persona_llm", showPersona)
+        return editor.commit()
     }
 
     fun saveExpandableInput(enabled: Boolean) {

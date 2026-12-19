@@ -61,7 +61,7 @@ class RpBackupFileTest {
         }
     }
 
-    private fun writeJpeg(file: File) {
+    private fun writeJpeg(file: File): ByteArray {
         val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
         bmp.eraseColor(Color.DKGRAY)
         val bytes = ByteArrayOutputStream().also { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
@@ -69,6 +69,7 @@ class RpBackupFileTest {
         bmp.recycle()
         file.parentFile?.mkdirs()
         file.writeBytes(bytes)
+        return bytes
     }
 
     private fun backupFile(db: AppDatabase) = RpBackupFile(
@@ -96,10 +97,11 @@ class RpBackupFileTest {
         )
         prefs.saveRpMemory(charId, "Owes Sam a favor")
         prefs.saveRpLayout(charId, SharedPreferencesHelper.RP_LAYOUT_BUBBLES)
+        prefs.saveRpShowPersona(charId, false)
         prefs.saveRpLorebookId(charId, loreId)
         writeJpeg(RpAvatarStorage.avatarFile(app, charId))
         val personaPhoto = "persona_1700000000000.jpg"
-        writeJpeg(RpAvatarStorage.personaFile(app, personaPhoto))
+        val personaJpeg = writeJpeg(RpAvatarStorage.personaFile(app, personaPhoto))
         prefs.saveRpPersonaFor(
             charId,
             RpPersonaChoice(name = "Sam", description = "A ferryman", photo = personaPhoto, enabled = true),
@@ -108,7 +110,7 @@ class RpBackupFileTest {
         prefs.saveRpActiveCharacterId(charId)
 
         val sceneName = "${UUID.randomUUID()}.jpg"
-        writeJpeg(File(ScenePhoto.sceneDir(app), sceneName))
+        val sceneJpeg = writeJpeg(File(ScenePhoto.sceneDir(app), sceneName))
 
         val sessionId = db.chatDao().insertSessionAndMessages(
             ChatSession(
@@ -130,10 +132,8 @@ class RpBackupFileTest {
         val swipeJson = """{"alts":["Fine. Show me.","She nods once."],"index":0,""" +
             """"pictureUris":["content://io.github.warexpor.gradation.fileprovider/owned/scene_photos/$sceneName"],"earlier":{}}"""
         prefs.saveRpSwipeJson(sessionId, swipeJson)
-        prefs.saveChatFork(
-            sessionId, forkIndex = 1, anchorIndex = 1,
-            messagesJson = """[{"role":"assistant","content":"\"An older reply.\""}]""",
-        )
+        val forkJson = """[{"role":"assistant","content":"\"An older reply.\""}]"""
+        prefs.saveChatFork(sessionId, forkIndex = 1, anchorIndex = 1, messagesJson = forkJson)
         prefs.setChatForkEditing(sessionId, true, "closer look", cut = 1, from = 0)
         prefs.saveAskComposerDrafts(
             ComposerDrafts.remember(prefs.getAskComposerDrafts(), sessionId, "unsent dock line"),
@@ -153,7 +153,7 @@ class RpBackupFileTest {
         AppDatabase.setInstanceForTesting(fresh)
         wipeState()
         try {
-            val restored = backupFile(fresh).importBackup(zipOf(exported.toByteArray()))
+            val restored = zipOf(exported.toByteArray()).use { backupFile(fresh).importBackup(it) }
             assertEquals(1, restored.characters)
             assertEquals(1, restored.lorebooks)
             assertEquals(1, restored.chats)
@@ -163,19 +163,28 @@ class RpBackupFileTest {
             assertNotNull(character)
             val newCharId = character!!.id
             assertEquals("Mira", character.name)
+            assertEquals("Sharp", character.personality)
+            assertEquals("Fine. Show me.", character.greeting)
             assertEquals("Owes Sam a favor", prefs.getRpMemory(newCharId))
             assertEquals(SharedPreferencesHelper.RP_LAYOUT_BUBBLES, prefs.getRpLayout(newCharId))
+            assertFalse("show-persona off survives", prefs.isRpShowPersona(newCharId))
             val pinnedBook = prefs.getRpLorebookId(newCharId)?.let { fresh.rpDao().getLorebookById(it) }
             assertEquals("Docks", pinnedBook?.name)
+            assertEquals("[keys: dock]\nThe tide goes out.", pinnedBook?.content)
             assertTrue("portrait restored", RpAvatarStorage.hasAvatar(app, newCharId))
             val persona = prefs.getRpPersonaFor(newCharId)
             assertEquals("Sam", persona?.name)
+            assertEquals("A ferryman", persona?.description)
+            assertTrue(persona?.enabled == true)
             assertEquals(personaPhoto, persona?.photo)
             assertTrue(
-                "persona portrait restored",
-                ScenePhoto.completeJpeg(RpAvatarStorage.personaFile(app, personaPhoto)),
+                "persona portrait bytes restored verbatim",
+                personaJpeg.contentEquals(RpAvatarStorage.personaFile(app, personaPhoto).readBytes()),
             )
-            assertEquals(listOf("Sam"), prefs.getRpPersonaPresets().map { it.name })
+            val presets = prefs.getRpPersonaPresets()
+            assertEquals(listOf("Sam"), presets.map { it.name })
+            assertEquals("Ferryman", presets.single().description)
+            assertEquals(personaPhoto, presets.single().photo)
             assertEquals(newCharId, prefs.getRpActiveCharacterId())
 
             val sessions = fresh.chatDao().getAllSessionsOnce()
@@ -184,6 +193,9 @@ class RpBackupFileTest {
             assertEquals(newCharId, session.characterId)
             assertEquals("Mira at the docks", session.title)
             assertEquals(2, fresh.chatDao().countMessages(session.id))
+            val texts = fresh.chatDao().getMessagesForSession(session.id)
+                .sortedBy { it.id }.map { it.content.trim('"') }
+            assertEquals(listOf("I need a boat.", "Fine. Show me."), texts)
             assertEquals("Sam hid the map in his coat.", prefs.getRpFacts(session.id))
             assertEquals("Mira showed Sam the map.", prefs.getRpFactsPrevious(session.id))
             assertTrue(prefs.isRpFactsPaused(session.id))
@@ -191,10 +203,11 @@ class RpBackupFileTest {
             assertTrue(prefs.isSessionPinned(session.id))
             assertEquals(swipeJson, prefs.getRpSwipeJson(session.id))
             assertTrue(
-                "scene photo restored",
-                ScenePhoto.completeJpeg(File(ScenePhoto.sceneDir(app), sceneName)),
+                "scene photo bytes restored verbatim",
+                sceneJpeg.contentEquals(File(ScenePhoto.sceneDir(app), sceneName).readBytes()),
             )
             assertEquals(1, prefs.getChatForkIndex(session.id))
+            assertEquals(forkJson, prefs.getChatForkMessagesJson(session.id))
             assertTrue(prefs.isChatForkEditing(session.id))
             assertEquals(1, prefs.getChatForkEditCut(session.id))
             assertEquals(0, prefs.getChatForkEditFrom(session.id))
@@ -253,19 +266,22 @@ class RpBackupFileTest {
 
     @Test
     fun traversalPhotoEntriesAreNeverWrittenOutsideTheirFolder() = runBlocking {
+        // Real JPEG bytes: junk payloads would be refused by the JPEG gates even if the
+        // entry-name checks were deleted, which would prove nothing.
+        val jpeg = writeJpeg(File(app.cacheDir, "traversal-payload.jpg"))
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
             zip.putNextEntry(ZipEntry("manifest.json"))
             zip.write("""{"format":"gradation-rp-backup","version":1}""".toByteArray(Charsets.UTF_8))
             zip.closeEntry()
             zip.putNextEntry(ZipEntry("photos/scene/../evil.jpg"))
-            zip.write(byteArrayOf(1, 2, 3))
+            zip.write(jpeg)
             zip.closeEntry()
             zip.putNextEntry(ZipEntry("photos/personas/../../evil2.jpg"))
-            zip.write(byteArrayOf(1, 2, 3))
+            zip.write(jpeg)
             zip.closeEntry()
         }
-        val counts = backupFile(db).importBackup(zipOf(out.toByteArray()))
+        val counts = zipOf(out.toByteArray()).use { backupFile(db).importBackup(it) }
         assertEquals(0, counts.chats)
         assertFalse(File(app.filesDir, "evil.jpg").exists())
         assertFalse(File(app.filesDir.parentFile, "evil2.jpg").exists())

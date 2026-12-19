@@ -7,7 +7,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -264,9 +268,23 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    /**
+     * One backup operation at a time. Scan, export and import all read or write the same
+     * side logs; two imports racing would overwrite each other's notes file and lose one
+     * import's facts, portraits and pins for good. The fragment also disables its buttons
+     * while busy, but the lock is what makes the loss impossible.
+     */
+    private val rpBackupMutex = Mutex()
+
+    /** A picked backup waiting on its confirmation, kept here so a rotation can re-ask. */
+    internal var pendingRpBackupUri: Uri? = null
+    internal var pendingRpBackupScan: RpBackupScan? = null
+
     /** Whether a roleplay backup would hold anything. */
     suspend fun hasRpBackupData(): Boolean = withContext(Dispatchers.IO) {
         rpRepository.getAllCharactersOnce().isNotEmpty() ||
+            rpRepository.getAllLorebooksOnce().isNotEmpty() ||
+            SharedPreferencesHelper(getApplication()).getRpPersonaPresets().isNotEmpty() ||
             repository.getAllSessionsOnce().any { it.mode == ChatMode.RP.storageValue }
     }
 
@@ -279,22 +297,28 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
         val app = getApplication<Application>()
         val cache = File(app.cacheDir, "rp-backup-${System.nanoTime()}.zip")
         var counts = RpBackupCounts()
-        withContext(Dispatchers.IO) {
-            BackupIo.publish(cache, { app.contentResolver.openOutputStream(uri, "wt") }) { stream ->
-                counts = rpBackupFile.writeBackup(stream)
+        rpBackupMutex.withLock {
+            withContext(Dispatchers.IO) {
+                BackupIo.publish(cache, { app.contentResolver.openOutputStream(uri, "wt") }) { stream ->
+                    counts = rpBackupFile.writeBackup(stream)
+                }
             }
         }
         return counts
     }
 
     /** Counts what a picked backup would update, before anything is written. */
-    suspend fun scanRpBackup(uri: Uri): RpBackupScan = withContext(Dispatchers.Default) {
-        withRpBackupZip(uri) { rpBackupFile.scan(it) }
+    suspend fun scanRpBackup(uri: Uri): RpBackupScan = rpBackupMutex.withLock {
+        withContext(Dispatchers.Default) {
+            withRpBackupZip(uri) { rpBackupFile.scan(it) }
+        }
     }
 
     /** Imports a picked backup: lorebooks, characters, personas, photos, then chats. */
-    suspend fun importRpBackup(uri: Uri): RpBackupCounts = withContext(Dispatchers.Default) {
-        withRpBackupZip(uri) { rpBackupFile.importBackup(it) }
+    suspend fun importRpBackup(uri: Uri): RpBackupCounts = rpBackupMutex.withLock {
+        withContext(Dispatchers.Default) {
+            withRpBackupZip(uri) { rpBackupFile.importBackup(it) }
+        }
     }
 
     /** Copies the picked file to a temp ZIP for random access, and always removes it. */
@@ -307,6 +331,9 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
                     val buf = ByteArray(8192)
                     var total = 0L
                     while (true) {
+                        // The copy is blocking IO; without this a cancelled scan keeps
+                        // copying up to the cap before anyone notices.
+                        currentCoroutineContext().ensureActive()
                         val n = input.read(buf)
                         if (n < 0) break
                         if (n == 0) throw java.io.IOException("Backup read returned no bytes")
@@ -320,11 +347,63 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
             } ?: throw RpBackupException(RpBackupException.Kind.BadFormat)
-            return java.util.zip.ZipFile(tmp).use { block(it) }
-        } catch (e: java.util.zip.ZipException) {
-            throw RpBackupException(RpBackupException.Kind.BadFormat)
+            // Count entries before ZipFile parses the whole central directory: a crafted
+            // file under the copy cap can carry millions of tiny entries.
+            if (zipEntryCount(tmp) > RpBackupFile.MAX_ENTRIES) {
+                throw RpBackupException(RpBackupException.Kind.TooManyEntries)
+            }
+            // Only the open is translated: a ZipException from inside the import, after
+            // lorebooks and photos have landed, is a failed import, not a bad file.
+            val zip = try {
+                java.util.zip.ZipFile(tmp)
+            } catch (e: java.util.zip.ZipException) {
+                throw RpBackupException(RpBackupException.Kind.BadFormat)
+            }
+            return zip.use { block(it) }
         } finally {
             tmp.delete()
+        }
+    }
+
+    /**
+     * Total entries from the end-of-central-directory record, which is O(1) to read. The
+     * ZIP64 sentinel (and a missing record) falls back to a streaming count that stops
+     * past the cap without reading entry bodies.
+     */
+    private fun zipEntryCount(file: File): Int {
+        val len = file.length()
+        if (len >= 22) {
+            val tailSize = minOf(len, 65_557L).toInt()
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(len - tailSize)
+                val tail = ByteArray(tailSize)
+                raf.readFully(tail)
+                for (i in tail.size - 22 downTo 0) {
+                    if (tail[i] == 0x50.toByte() && tail[i + 1] == 0x4B.toByte() &&
+                        tail[i + 2] == 0x05.toByte() && tail[i + 3] == 0x06.toByte()
+                    ) {
+                        val commentLen = (tail[i + 20].toInt() and 0xFF) or
+                            ((tail[i + 21].toInt() and 0xFF) shl 8)
+                        if (commentLen != tail.size - (i + 22)) continue
+                        val total = (tail[i + 10].toInt() and 0xFF) or
+                            ((tail[i + 11].toInt() and 0xFF) shl 8)
+                        if (total != 0xFFFF) return total
+                        break
+                    }
+                }
+            }
+        }
+        return try {
+            java.util.zip.ZipInputStream(file.inputStream()).use { zis ->
+                var count = 0
+                while (zis.nextEntry != null) {
+                    count++
+                    if (count > RpBackupFile.MAX_ENTRIES) return count
+                }
+                count
+            }
+        } catch (e: java.util.zip.ZipException) {
+            throw RpBackupException(RpBackupException.Kind.BadFormat)
         }
     }
 

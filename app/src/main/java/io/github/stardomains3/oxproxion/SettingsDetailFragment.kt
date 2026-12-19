@@ -113,29 +113,58 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
         }
     }
 
+    /**
+     * One backup operation at a time from this screen. The ViewModel mutex is the real
+     * guard against two imports overwriting each other's side logs; this flag only stops
+     * a second picker from opening while the first is still working. A rotation loses
+     * this flag (and an in-flight scan), but a picked backup waiting on its confirmation
+     * is kept in the ViewModel and re-asked when the screen comes back.
+     */
+    private var rpBackupBusy = false
+
+    private fun setRpBackupBusy(busy: Boolean) {
+        rpBackupBusy = busy
+        val root = view ?: return
+        root.findViewById<View>(R.id.exportRpBackupButton)?.isEnabled = !busy
+        root.findViewById<View>(R.id.importRpBackupButton)?.isEnabled = !busy
+    }
+
+    private fun clearPendingRpBackup() {
+        savedChatsViewModel.pendingRpBackupUri = null
+        savedChatsViewModel.pendingRpBackupScan = null
+    }
+
     private val exportRpBackupLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            result.data?.data?.let { uri ->
-                viewLifecycleOwner.lifecycleScope.launch {
-                    try {
-                        val counts = savedChatsViewModel.exportRpBackupTo(uri)
-                        GlassNotice.show(
-                            requireContext(),
-                            getString(R.string.notice_rp_backup_exported, counts.characters, counts.chats),
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Throwable) {
-                        GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
-                    }
+        val uri = result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK }
+        if (uri == null) {
+            setRpBackupBusy(false)
+            return@registerForActivityResult
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val counts = savedChatsViewModel.exportRpBackupTo(uri)
+                if (isAdded) {
+                    GlassNotice.show(
+                        requireContext(),
+                        getString(R.string.notice_rp_backup_exported, counts.characters, counts.chats),
+                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                if (isAdded) GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+            } finally {
+                setRpBackupBusy(false)
             }
         }
     }
 
     private val importRpBackupLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
-        val uri = result.data?.data ?: return@registerForActivityResult
+        val uri = result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK }
+        if (uri == null) {
+            setRpBackupBusy(false)
+            return@registerForActivityResult
+        }
         viewLifecycleOwner.lifecycleScope.launch {
             val scan = try {
                 savedChatsViewModel.scanRpBackup(uri)
@@ -143,42 +172,116 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
                 throw e
             } catch (e: RpBackupException) {
                 if (isAdded) GlassNotice.show(requireContext(), rpBackupErrorText(e))
+                clearPendingRpBackup()
+                setRpBackupBusy(false)
                 return@launch
             } catch (_: Throwable) {
                 if (isAdded) GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+                clearPendingRpBackup()
+                setRpBackupBusy(false)
                 return@launch
             }
+            // Parked in the ViewModel before the dialog: a rotation destroys the dialog
+            // but not the question, and the recreated screen asks again.
+            savedChatsViewModel.pendingRpBackupUri = uri
+            savedChatsViewModel.pendingRpBackupScan = scan
             if (!isAdded) return@launch
-            if (scan.charactersOverwrite > 0 || scan.lorebooksOverwrite > 0) {
-                GrokConfirmDialog.show(
-                    fragment = this@SettingsDetailFragment,
-                    title = getString(R.string.rp_backup_import_title),
-                    message = getString(
-                        R.string.rp_backup_import_body,
-                        scan.charactersOverwrite,
-                        scan.charactersTotal,
-                        scan.lorebooksOverwrite,
-                        scan.lorebooksTotal,
-                        scan.chats,
-                    ),
-                    confirmText = getString(R.string.rp_backup_import_confirm),
-                    onConfirm = { runRpBackupImport(uri) },
-                    destructive = false,
-                )
+            if (rpBackupNeedsConfirm(scan)) {
+                showRpBackupConfirm()
             } else {
-                runRpBackupImport(uri)
+                runRpBackupImport(uri, scan)
             }
         }
     }
 
-    private fun runRpBackupImport(uri: Uri) {
+    private fun rpBackupNeedsConfirm(scan: RpBackupScan): Boolean =
+        scan.charactersOverwrite > 0 || scan.lorebooksOverwrite > 0 || scan.llmOverwrite
+
+    private fun showRpBackupConfirm() {
+        val scan = savedChatsViewModel.pendingRpBackupScan ?: return
+        if (!isAdded) return
+        setRpBackupBusy(true)
+        val body = getString(
+            R.string.rp_backup_import_body,
+            scan.charactersOverwrite,
+            scan.charactersTotal,
+            scan.lorebooksOverwrite,
+            scan.lorebooksTotal,
+            scan.chats,
+        )
+        GrokConfirmDialog.show(
+            fragment = this@SettingsDetailFragment,
+            title = getString(R.string.rp_backup_import_title),
+            message = if (scan.llmOverwrite) {
+                body + "\n" + getString(R.string.rp_backup_import_llm_line)
+            } else {
+                body
+            },
+            confirmText = getString(R.string.rp_backup_import_confirm),
+            onConfirm = {
+                val uri = savedChatsViewModel.pendingRpBackupUri
+                if (uri != null) runRpBackupImport(uri, scan) else setRpBackupBusy(false)
+            },
+            onCancel = {
+                clearPendingRpBackup()
+                setRpBackupBusy(false)
+            },
+            destructive = false,
+        )
+    }
+
+    /** Re-ask after a rotation recreated this screen with a backup still unconfirmed. */
+    private fun maybeShowPendingRpBackup() {
+        if (savedChatsViewModel.pendingRpBackupUri == null) return
+        setRpBackupBusy(true)
+        showRpBackupConfirm()
+    }
+
+    private fun runRpBackupImport(uri: Uri, confirmed: RpBackupScan) {
         viewLifecycleOwner.lifecycleScope.launch {
+            // The document may have changed while the confirmation was up. Re-scan and
+            // re-ask instead of importing different counts than the ones confirmed.
+            val fresh = try {
+                savedChatsViewModel.scanRpBackup(uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RpBackupException) {
+                if (isAdded) GlassNotice.show(requireContext(), rpBackupErrorText(e))
+                clearPendingRpBackup()
+                setRpBackupBusy(false)
+                return@launch
+            } catch (_: Throwable) {
+                if (isAdded) GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+                clearPendingRpBackup()
+                setRpBackupBusy(false)
+                return@launch
+            }
+            if (fresh.charactersOverwrite != confirmed.charactersOverwrite ||
+                fresh.charactersTotal != confirmed.charactersTotal ||
+                fresh.lorebooksOverwrite != confirmed.lorebooksOverwrite ||
+                fresh.lorebooksTotal != confirmed.lorebooksTotal ||
+                fresh.chats != confirmed.chats ||
+                fresh.llmOverwrite != confirmed.llmOverwrite
+            ) {
+                savedChatsViewModel.pendingRpBackupScan = fresh
+                if (isAdded) {
+                    if (rpBackupNeedsConfirm(fresh)) showRpBackupConfirm() else runRpBackupImport(uri, fresh)
+                }
+                return@launch
+            }
             try {
                 val counts = savedChatsViewModel.importRpBackup(uri)
                 if (isAdded) {
                     GlassNotice.show(
                         requireContext(),
-                        getString(R.string.notice_rp_backup_imported, counts.characters, counts.chats),
+                        if (counts.skippedChats > 0) {
+                            getString(
+                                R.string.notice_rp_backup_imported_skipped,
+                                counts.characters, counts.chats, counts.skippedChats,
+                            )
+                        } else {
+                            getString(R.string.notice_rp_backup_imported, counts.characters, counts.chats)
+                        },
                     )
                 }
             } catch (e: CancellationException) {
@@ -187,6 +290,9 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
                 if (isAdded) GlassNotice.show(requireContext(), rpBackupErrorText(e))
             } catch (_: Throwable) {
                 if (isAdded) GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+            } finally {
+                clearPendingRpBackup()
+                setRpBackupBusy(false)
             }
         }
     }
@@ -196,6 +302,7 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
         RpBackupException.Kind.TooNew -> getString(R.string.notice_rp_backup_newer)
         RpBackupException.Kind.TooLarge ->
             getString(R.string.import_error_too_large, e.limitBytes / (1024 * 1024))
+        RpBackupException.Kind.TooManyEntries -> getString(R.string.notice_rp_backup_too_many_entries)
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -207,6 +314,7 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
 
         inflateSection(view)
         bindValues(view)
+        maybeShowPendingRpBackup()
         // Every dialog opened from a row edits what the row shows, so refresh when one closes.
         childFragmentManager.registerFragmentLifecycleCallbacks(object : FragmentManager.FragmentLifecycleCallbacks() {
             override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
@@ -466,6 +574,7 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
         view.findViewById<View>(R.id.exportHistoryButton).setOnClickListener { exportChats() }
         view.findViewById<View>(R.id.exportRpBackupButton).setOnClickListener { exportRpBackup() }
         view.findViewById<View>(R.id.importRpBackupButton).setOnClickListener { importRpBackup() }
+        setRpBackupBusy(rpBackupBusy || savedChatsViewModel.pendingRpBackupUri != null)
         view.findViewById<View>(R.id.helpButton).setOnClickListener { open(HelpFragment()) }
         view.findViewById<View>(R.id.licensesButton).setOnClickListener { open(LicenseListFragment()) }
     }
@@ -860,9 +969,12 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
     }
 
     private fun exportRpBackup() {
+        if (rpBackupBusy) return
+        setRpBackupBusy(true)
         viewLifecycleOwner.lifecycleScope.launch {
             if (!savedChatsViewModel.hasRpBackupData()) {
                 GlassNotice.show(requireContext(), getString(R.string.notice_no_rp_backup))
+                setRpBackupBusy(false)
                 return@launch
             }
             val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
@@ -876,6 +988,8 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
     }
 
     private fun importRpBackup() {
+        if (rpBackupBusy) return
+        setRpBackupBusy(true)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             // File managers mislabel zips; let the manifest inside say what it is.

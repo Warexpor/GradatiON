@@ -22,8 +22,10 @@ import kotlin.coroutines.cancellation.CancellationException
  *  as the separate character and chat backups it is made of. */
 @Serializable
 data class RpBackupManifest(
-    val format: String = RpBackupFile.FORMAT,
-    val version: Int = RpBackupFile.VERSION,
+    // No defaults: a manifest that omits either field does not decode, instead of
+    // quietly passing as the current format.
+    val format: String,
+    val version: Int,
     val createdAt: Long = 0L,
     val appVersion: String = "",
     val characters: Int = 0,
@@ -65,10 +67,12 @@ data class RpBackupScan(
     val lorebooksTotal: Int,
     val lorebooksOverwrite: Int,
     val chats: Int,
+    /** The backup would replace the LLM-mode persona/memory/layout/voice block. */
+    val llmOverwrite: Boolean = false,
 )
 
 internal class RpBackupException(val kind: Kind, val limitBytes: Long = 0L) : IOException(kind.name) {
-    enum class Kind { BadFormat, TooNew, TooLarge }
+    enum class Kind { BadFormat, TooNew, TooLarge, TooManyEntries }
 }
 
 internal class RpBackupFile(
@@ -99,31 +103,39 @@ internal class RpBackupFile(
             zip.putTextEntry(LOREBOOKS_ENTRY) { RpBackupWriter.writeLorebooks(it, loreExports) }
 
             // Portraits and wallpapers as binary entries, by position in characters.json:
-            // the encoding is the existing capped one, without another Base64 layer.
-            characters.forEachIndexed { index, character ->
-                RpAvatarStorage.encodeAvatarBase64(app, character.id)?.takeIf { it.isNotEmpty() }
-                    ?.let { encoded ->
-                        runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
-                    }?.let { bytes ->
+            // the encoding is the existing capped one, without another Base64 layer. The
+            // encode result is kept per character because it distinguishes "removed" ("")
+            // from "torn, cannot carry" (null) in the JSON below.
+            val avatarEncoded = characters.map { RpAvatarStorage.encodeAvatarBase64(app, it.id) }
+            val wallpaperEncoded = characters.map { character ->
+                RpWallpaperBackup.encode(
+                    BackgroundPhoto.file(app, BackgroundPhoto.slotForCharacter(character.id)),
+                )
+            }
+            val avatarWritten = BooleanArray(characters.size)
+            val wallpaperWritten = BooleanArray(characters.size)
+            characters.forEachIndexed { index, _ ->
+                avatarEncoded[index]?.takeIf { it.isNotEmpty() }
+                    ?.let { encoded -> runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull() }
+                    ?.let { bytes ->
                         if (bytes.isNotEmpty()) {
                             zip.putBytesEntry("photos/avatars/${index.padded()}.jpg", bytes)
                             photos++
+                            avatarWritten[index] = true
                         }
                     }
-                RpWallpaperBackup.encode(
-                    BackgroundPhoto.file(app, BackgroundPhoto.slotForCharacter(character.id)),
-                )?.takeIf { it.isNotEmpty() }
-                    ?.let { encoded ->
-                        runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
-                    }?.let { bytes ->
+                wallpaperEncoded[index]?.takeIf { it.isNotEmpty() }
+                    ?.let { encoded -> runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull() }
+                    ?.let { bytes ->
                         if (bytes.isNotEmpty()) {
                             zip.putBytesEntry("photos/wallpapers/${index.padded()}.jpg", bytes)
                             photos++
+                            wallpaperWritten[index] = true
                         }
                     }
             }
 
-            val exports = characters.map { c ->
+            val exports = characters.mapIndexed { index, c ->
                 val voice = prefs.getRpVoice(c.id)
                 RpCharacterExport(
                     name = c.name.trim(),
@@ -135,9 +147,10 @@ internal class RpBackupFile(
                     prompt = c.prompt,
                     instruction = c.instruction,
                     exportKey = c.exportKey,
-                    // Carried as binary entries above; null here would mean "leave local"
-                    // on a plain character import, which this file never goes through.
-                    avatarBase64 = null,
+                    // A written binary entry carries the picture, so the field is null.
+                    // No entry keeps the encode result: "" (removed) clears on merge,
+                    // null (torn) leaves the local picture alone.
+                    avatarBase64 = if (avatarWritten[index]) null else avatarEncoded[index],
                     photoUri = null,
                     memory = prefs.getRpMemory(c.id),
                     layout = prefs.getRpLayout(c.id),
@@ -147,7 +160,7 @@ internal class RpBackupFile(
                     lorebookName = prefs.getRpLorebookId(c.id)?.let { loreNameById[it] }
                         ?: prefs.getPendingRpLorebookName(c.id)
                         ?: "",
-                    wallpaperBase64 = null,
+                    wallpaperBase64 = if (wallpaperWritten[index]) null else wallpaperEncoded[index],
                     personaChoice = prefs.getRpPersonaFor(c.id),
                     showPersona = prefs.isRpShowPersona(c.id),
                 )
@@ -237,6 +250,8 @@ internal class RpBackupFile(
             val activeKey = prefs.getRpActiveCharacterId()
                 ?.let { rp.getCharacterById(it) }?.exportKey?.takeIf { it.isNotBlank() }
             val manifest = RpBackupManifest(
+                format = FORMAT,
+                version = VERSION,
                 createdAt = System.currentTimeMillis(),
                 appVersion = runCatching {
                     app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
@@ -285,6 +300,7 @@ internal class RpBackupFile(
                 rp.getAllLorebooksOnce().map { it.name },
             ),
             chats = chatEntries(zip).size,
+            llmOverwrite = llmBlockDiffers(readPersonas(zip)),
         )
     }
 
@@ -302,15 +318,12 @@ internal class RpBackupFile(
             RpCharacterPrefsBackup.bindPending(prefs, rp.getAllLorebooksOnce())
         }
 
-        restorePersonaPhotoFiles(zip)
-        restoreScenePhotoFiles(zip)
-
-        var characterCount = 0
-        val characters = readCharactersWithPhotos(zip)
-        if (characters.isNotEmpty()) {
-            val imported = importCharacters(characters)
-            characterCount = RpImportRules.importedCharacterCount(imported)
+        val restoredPhotoBytes = restorePersonaPhotoFiles(zip) + restoreScenePhotoFiles(zip)
+        if (restoredPhotoBytes > MAX_ZIP_BYTES) {
+            throw RpBackupException(RpBackupException.Kind.TooLarge, MAX_ZIP_BYTES)
         }
+
+        val characterCount = importCharactersBatched(zip)
 
         applyPersonasBackup(zip)
 
@@ -318,18 +331,27 @@ internal class RpBackupFile(
         var skipped = 0
         var messageTotal = 0
         for (entry in chatEntries(zip)) {
+            // One bad or oversized chat entry skips that chat; the rest of the backup
+            // still lands. (The exporter has no per-chat ceiling, so a photo-heavy chat
+            // over the entry cap is a skip with a count, never a lost import.)
+            val exported = try {
+                decodeEntry<ExportedChatSession>(zip, entry, MAX_JSON_ENTRY_BYTES)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("RpBackupFile", "Skipped an unreadable chat entry in the backup", e)
+                skipped++
+                continue
+            }
+            if (exported.messages.size > MAX_MESSAGES_PER_CHAT) {
+                skipped++
+                continue
+            }
             try {
-                val exported = decodeEntry<ExportedChatSession>(zip, entry, MAX_JSON_ENTRY_BYTES)
-                if (exported.messages.size > MAX_MESSAGES_PER_CHAT) {
-                    skipped++
-                    continue
-                }
                 importChat(exported)
                 chatCount++
                 messageTotal += exported.messages.size
             } catch (e: CancellationException) {
-                throw e
-            } catch (e: RpBackupException) {
                 throw e
             } catch (e: Exception) {
                 Log.e("RpBackupFile", "Skipped a chat entry in the backup", e)
@@ -350,84 +372,160 @@ internal class RpBackupFile(
         )
     }
 
-    /** Characters and lorebooks through the hub's merge and crash-safe side log. No greeting
-     *  sync: there is no open chat on screen in Settings, and the next open reloads it. */
-    private suspend fun importCharacters(characters: List<RpCharacterExport>): List<ImportedCharacter> {
-        val carried = CharacterImportSideLog.read(CharacterImportSideLog.file(app)).orEmpty()
-        val imported = rp.importCharacters(characters) { rows ->
-            val fresh = CharacterImportSideLog.notesFor(rows, characters)
-            val freshIds = fresh.map { it.id }.toSet()
-            CharacterImportSideLog.write(
-                CharacterImportSideLog.file(app),
-                carried.filter { it.id !in freshIds } + fresh,
-            )
-        }
-        if (!CharacterImportSideLog.resume(app, AppDatabase.getDatabase(app))) {
-            Log.e("RpBackupFile", "Imported character notes could not be saved; will retry next launch")
-        }
-        // A character deleted on this phone before the backup arrived takes its old
-        // sessions with it, as in the hub import.
-        imported.forEach { row ->
-            if (row.isNew && row.exportKey.isNotBlank()) {
-                val oldId = prefs.takeDeletedRpCharacterId(row.exportKey)
-                if (oldId != null && oldId != row.id) {
-                    chats.remapSessionCharacterId(oldId, row.id)
-                }
+    /**
+     * Characters through the hub's merge and crash-safe side log, in batches bounded by
+     * cumulative picture bytes. Folding every portrait and wallpaper into one retained
+     * Base64 list (then re-encoding it all into the side log) held hundreds of MB for a
+     * hundred characters and OOMs mid-transaction; a batch folds, imports, resumes and
+     * frees its pictures before the next. No greeting sync: there is no open chat on
+     * screen in Settings, and the next open reloads it. The deleted-character tombstone
+     * remap rides inside the side-log resume.
+     */
+    private suspend fun importCharactersBatched(zip: ZipFile): Int {
+        val all = readCharacters(zip)
+        if (all.isEmpty()) return 0
+        var carried = CharacterImportSideLog.read(CharacterImportSideLog.file(app)).orEmpty()
+        val allRows = mutableListOf<ImportedCharacter>()
+        var batch = mutableListOf<RpCharacterExport>()
+        var batchBytes = 0L
+
+        suspend fun flush() {
+            if (batch.isEmpty()) return
+            val rows = rp.importCharacters(batch) { imported ->
+                val fresh = CharacterImportSideLog.notesFor(imported, batch)
+                val freshIds = fresh.map { it.id }.toSet()
+                CharacterImportSideLog.write(
+                    CharacterImportSideLog.file(app),
+                    carried.filter { it.id !in freshIds } + fresh,
+                )
             }
+            allRows += rows
+            if (!CharacterImportSideLog.resume(app, AppDatabase.getDatabase(app))) {
+                Log.e("RpBackupFile", "Imported character notes could not be saved; will retry next launch")
+            }
+            carried = CharacterImportSideLog.read(CharacterImportSideLog.file(app)).orEmpty()
+            batch = mutableListOf()
+            batchBytes = 0L
         }
-        return imported
+
+        for ((index, exported) in all.withIndex()) {
+            if (exported.name.trim().isEmpty()) continue
+            val (folded, bytes) = foldCharacterPhotos(zip, index, exported)
+            if (batch.isNotEmpty() && batchBytes + bytes > MAX_BATCH_PHOTO_BYTES) flush()
+            batch += folded
+            batchBytes += bytes
+        }
+        flush()
+        return RpImportRules.importedCharacterCount(allRows)
     }
 
-    private fun applyPersonasBackup(zip: ZipFile) {
-        val entry = zip.getEntry(PERSONAS_ENTRY) ?: return
-        val backup = runCatching {
+    /** One character with its binary picture entries folded back into the Base64 fields the
+     *  existing import machinery stores, plus the decoded picture bytes it now carries.
+     *  An inline Base64 picture in a crafted characters.json is held to the same caps as
+     *  a binary entry, by encoded length, without decoding it first. */
+    private fun foldCharacterPhotos(
+        zip: ZipFile,
+        index: Int,
+        exported: RpCharacterExport,
+    ): Pair<RpCharacterExport, Long> {
+        var bytes = 0L
+        val avatarBytes = zip.readPhotoEntry("photos/avatars/${index.padded()}.jpg")
+        if (avatarBytes != null) bytes += avatarBytes.size
+        val wallpaperBytes = zip.readPhotoEntry("photos/wallpapers/${index.padded()}.jpg")
+        if (wallpaperBytes != null) bytes += wallpaperBytes.size
+        val avatarInline = exported.avatarBase64?.takeIf { inlinePictureOk(it, RpAvatarStorage.EXPORT_MAX_BYTES) }
+        val wallpaperInline = exported.wallpaperBase64?.takeIf { inlinePictureOk(it, RpWallpaperBackup.MAX_BYTES) }
+        if (avatarBytes == null && avatarInline != null) bytes += avatarInline.length * 3L / 4
+        if (wallpaperBytes == null && wallpaperInline != null) bytes += wallpaperInline.length * 3L / 4
+        return exported.copy(
+            avatarBase64 = avatarBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: avatarInline,
+            wallpaperBase64 = wallpaperBytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: wallpaperInline,
+        ) to bytes
+    }
+
+    private fun inlinePictureOk(encoded: String, maxDecodedBytes: Int): Boolean =
+        encoded.length.toLong() <= maxDecodedBytes * 4L / 3 + 16
+
+    private fun readPersonas(zip: ZipFile): RpPersonaPresetsBackup? {
+        val entry = zip.getEntry(PERSONAS_ENTRY) ?: return null
+        return runCatching {
             json.decodeFromString<RpPersonaPresetsBackup>(
                 ImportBounds.decode(readEntryBytes(zip, entry, MAX_JSON_ENTRY_BYTES)),
             )
-        }.getOrNull() ?: return
+        }.getOrNull()
+    }
+
+    /** Whether the backup's LLM-mode block would replace what is here now (so the import
+     *  confirmation must mention it, even when no character or lorebook is overwritten). */
+    private fun llmBlockDiffers(backup: RpPersonaPresetsBackup?): Boolean {
+        if (backup == null) return false
+        backup.llmChoice?.let { choice ->
+            val safe = choice.copy(
+                name = choice.name.take(200),
+                description = choice.description.take(RpPromptEngine.MEMORY_MAX_CHARS),
+                photo = choice.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) },
+            )
+            if (safe != prefs.getRpPersonaFor(null)) return true
+        }
+        backup.llmMemory?.let { memory ->
+            if (memory.trim().take(RpPromptEngine.MEMORY_MAX_CHARS) != prefs.getRpMemory(null)) return true
+        }
+        backup.llmLayout?.takeIf { it in RP_LAYOUTS }?.let { layout ->
+            if (layout != prefs.getRpLayout(null)) return true
+        }
+        llmVoice(backup)?.let { voice ->
+            if (voice != prefs.getRpVoice(null)) return true
+        }
+        backup.llmShowPersona?.let { show ->
+            if (show != prefs.isRpShowPersona(null)) return true
+        }
+        return false
+    }
+
+    private fun llmVoice(backup: RpPersonaPresetsBackup): SharedPreferencesHelper.RpVoice? {
+        if (backup.llmVoicePitch == null && backup.llmVoiceRate == null) return null
+        val current = prefs.getRpVoice(null)
+        return SharedPreferencesHelper.RpVoice(
+            name = backup.llmVoiceName?.takeIf { it.isNotBlank() },
+            pitch = backup.llmVoicePitch?.takeIf { it.isFinite() && it in 0.25f..4f } ?: current.pitch,
+            rate = backup.llmVoiceRate?.takeIf { it.isFinite() && it in 0.25f..4f } ?: current.rate,
+        )
+    }
+
+    /** Presets and the LLM block in one commit, so a kill cannot leave half of it applied
+     *  with no next-launch retry (re-importing to retry would duplicate every chat). */
+    private fun applyPersonasBackup(zip: ZipFile) {
+        val backup = readPersonas(zip) ?: return
         // Presets union by name, existing copies kept, the library's cap of 12 respected.
-        if (backup.presets.isNotEmpty()) {
-            val have = prefs.getRpPersonaPresets().map { it.name.trim() }.toMutableSet()
-            val merged = prefs.getRpPersonaPresets().toMutableList()
+        val mergedPresets = if (backup.presets.isEmpty()) {
+            null
+        } else {
+            val existing = prefs.getRpPersonaPresets()
+            val have = existing.map { it.name.trim() }.toMutableSet()
+            val merged = existing.toMutableList()
             for (preset in backup.presets) {
                 if (merged.size >= 12) break
                 if (!have.add(preset.name.trim())) continue
-                merged += preset.copy(
-                    photo = preset.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) },
-                )
+                merged += preset
             }
-            prefs.saveRpPersonaPresets(merged)
+            merged
         }
-        backup.llmChoice?.let { choice ->
-            prefs.saveRpPersonaFor(
-                null,
-                choice.copy(photo = choice.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) }),
-            )
-        }
-        backup.llmMemory?.let { prefs.saveRpMemory(null, it) }
-        backup.llmLayout?.takeIf { it in RP_LAYOUTS }?.let { prefs.saveRpLayout(null, it) }
-        if (backup.llmVoicePitch != null || backup.llmVoiceRate != null) {
-            val current = prefs.getRpVoice(null)
-            prefs.saveRpVoice(
-                null,
-                SharedPreferencesHelper.RpVoice(
-                    name = backup.llmVoiceName?.takeIf { it.isNotBlank() },
-                    pitch = backup.llmVoicePitch?.takeIf { it.isFinite() && it in 0.25f..4f } ?: current.pitch,
-                    rate = backup.llmVoiceRate?.takeIf { it.isFinite() && it in 0.25f..4f } ?: current.rate,
-                ),
-            )
-        }
-        backup.llmShowPersona?.let { prefs.saveRpShowPersona(null, it) }
+        val saved = prefs.applyRpBackupLlmBlock(
+            presets = mergedPresets,
+            choice = backup.llmChoice,
+            memory = backup.llmMemory,
+            layout = backup.llmLayout?.takeIf { it in RP_LAYOUTS },
+            voice = llmVoice(backup),
+            showPersona = backup.llmShowPersona,
+        )
+        if (!saved) Log.e("RpBackupFile", "Imported personas could not be saved; re-import to retry")
     }
 
     private suspend fun importChat(exported: ExportedChatSession) {
-        val characterId = when {
-            !exported.characterExportKey.isNullOrBlank() ->
-                rp.getCharacterByExportKey(exported.characterExportKey)?.id
-            exported.characterId != null ->
-                exported.characterId.takeIf { rp.getCharacterById(it) != null }
-            else -> null
-        }
+        // The export key only. A raw Room id from another phone would attach the chat to
+        // whoever holds that id here; a keyless chat in this format is an orphan by design.
+        val characterId = exported.characterExportKey?.takeIf { it.isNotBlank() }
+            ?.let { rp.getCharacterByExportKey(it)?.id }
         val session = ChatSession(
             title = exported.title,
             modelUsed = exported.modelUsed,
@@ -490,7 +588,9 @@ internal class RpBackupFile(
 
     // -- Photo files ---------------------------------------------------------------------------
 
-    private fun restorePersonaPhotoFiles(zip: ZipFile) {
+    /** Bytes actually written, so the caller can bound restored photos in aggregate. */
+    private fun restorePersonaPhotoFiles(zip: ZipFile): Long {
+        var written = 0L
         for (entry in zip.entries().toList()) {
             val name = entry.name.removePrefix("photos/personas/")
             if (entry.name == name || !RP_PERSONA_PHOTO_FILE.matches(name)) continue
@@ -500,11 +600,14 @@ internal class RpBackupFile(
                 ?: continue
             if (ScenePhoto.completeJpeg(bytes)) {
                 runCatching { ScenePhoto.writeAtomically(dest, bytes) }
+                written += bytes.size
             }
         }
+        return written
     }
 
-    private fun restoreScenePhotoFiles(zip: ZipFile) {
+    private fun restoreScenePhotoFiles(zip: ZipFile): Long {
+        var written = 0L
         val dir = ScenePhoto.sceneDir(app)
         for (entry in zip.entries().toList()) {
             val name = entry.name.removePrefix("photos/scene/")
@@ -516,8 +619,10 @@ internal class RpBackupFile(
                 ?: continue
             if (ScenePhoto.completeJpeg(bytes)) {
                 runCatching { ScenePhoto.writeAtomically(dest, bytes) }
+                written += bytes.size
             }
         }
+        return written
     }
 
     // -- Entry reading --------------------------------------------------------------------------
@@ -530,7 +635,9 @@ internal class RpBackupFile(
                 ImportBounds.decode(readEntryBytes(zip, entry, MAX_MANIFEST_BYTES)),
             )
         }.getOrElse { throw RpBackupException(RpBackupException.Kind.BadFormat) }
-        if (manifest.format != FORMAT) throw RpBackupException(RpBackupException.Kind.BadFormat)
+        if (manifest.format != FORMAT || manifest.version < 1) {
+            throw RpBackupException(RpBackupException.Kind.BadFormat)
+        }
         if (manifest.version > VERSION) throw RpBackupException(RpBackupException.Kind.TooNew)
         return manifest
     }
@@ -559,22 +666,6 @@ internal class RpBackupFile(
         }.getOrElse { throw RpBackupException(RpBackupException.Kind.BadFormat) }
     }
 
-    /** Characters with their binary portrait/wallpaper entries folded back into the Base64
-     *  fields the existing import machinery already knows how to store. */
-    private fun readCharactersWithPhotos(zip: ZipFile): List<RpCharacterExport> =
-        // Photo entries are indexed by position in the unfiltered list, as exported.
-        readCharacters(zip)
-            .mapIndexed { index, exported ->
-                val avatar = zip.readPhotoEntry("photos/avatars/${index.padded()}.jpg")
-                val wallpaper = zip.readPhotoEntry("photos/wallpapers/${index.padded()}.jpg")
-                exported.copy(
-                    avatarBase64 = avatar?.let { Base64.encodeToString(it, Base64.NO_WRAP) } ?: exported.avatarBase64,
-                    wallpaperBase64 = wallpaper?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
-                        ?: exported.wallpaperBase64,
-                )
-            }
-            .filter { it.name.trim().isNotEmpty() }
-
     private inline fun <reified T> decodeEntry(zip: ZipFile, entry: ZipEntry, maxBytes: Int): T {
         val bytes = try {
             readEntryBytes(zip, entry, maxBytes)
@@ -596,7 +687,7 @@ internal class RpBackupFile(
 
     private fun checkEntryCount(zip: ZipFile) {
         if (zip.size() > MAX_ENTRIES) {
-            throw RpBackupException(RpBackupException.Kind.TooLarge, MAX_ENTRIES.toLong())
+            throw RpBackupException(RpBackupException.Kind.TooManyEntries)
         }
     }
 
@@ -626,6 +717,9 @@ internal class RpBackupFile(
 
         /** The picked file itself, before it is copied to a temp file for random access. */
         const val MAX_ZIP_BYTES = 1_000_000_000L
+
+        /** Decoded portrait/wallpaper bytes folded into one character-import batch. */
+        const val MAX_BATCH_PHOTO_BYTES = 8 * 1024 * 1024L
 
         private val CHAT_ENTRY = Regex("^chats/\\d{4,}\\.json$")
         private val ROLES = setOf("user", "assistant", "system")

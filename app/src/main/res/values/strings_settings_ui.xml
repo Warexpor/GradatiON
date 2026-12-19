@@ -44,6 +44,9 @@
     <string name="rp_backup_import_title">Import roleplay backup?</string>
     <string name="rp_backup_import_body">%1$d of %2$d characters and %3$d of %4$d lorebooks will be updated. %5$d chats will be added as new copies</string>
     <string name="rp_backup_import_confirm">Import</string>
+    <string name="rp_backup_import_llm_line">The GradatiON (no-character) persona, memory, layout and voice will be replaced</string>
+    <string name="notice_rp_backup_imported_skipped">Roleplay backup imported: %1$d characters, %2$d chats (%3$d chats skipped)</string>
+    <string name="notice_rp_backup_too_many_entries">That backup has too many files</string>
 
     <string name="preset_edit_create_title">Create preset</string>
     <string name="preset_edit_edit_title">Edit preset</string>

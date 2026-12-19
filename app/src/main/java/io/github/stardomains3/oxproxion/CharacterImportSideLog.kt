@@ -106,6 +106,17 @@ internal object CharacterImportSideLog {
             accepted.map { it.id to it.exported },
             dao.getAllLorebooksOnce(),
         )
+        // A character deleted before this import left a tombstone mapping its export key
+        // to the dead row id its chats still point at. Reattach those chats here, inside
+        // the resume, so a kill afterwards cannot strand them: the tombstone is taken
+        // (removed) on first use, and a second run finds nothing to do but correct work.
+        for (note in accepted) {
+            val key = note.exportKey.takeIf { it.isNotBlank() } ?: continue
+            val oldId = prefs.takeDeletedRpCharacterId(key) ?: continue
+            if (oldId != note.id) {
+                db.chatDao().remapSessionCharacterId(oldId, note.id)
+            }
+        }
         if (!saved) {
             Log.e(TAG, "Imported character notes are still waiting")
             // Still drop rejected snapshot rows; leave accepted for the next launch.
