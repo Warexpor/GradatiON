@@ -2340,17 +2340,17 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
     }
 
     /**
-     * Roleplay's Delete takes only this message; the story after it stays. "Delete from here"
-     * is the old cut, offered when there is something after it.
+     * Delete takes only this message; everything after it stays, in both modes. "Delete
+     * from here" is the old cut, offered when there is something after it.
      */
-    private fun confirmRpDelete(position: Int) {
+    private fun confirmDeleteMessage(position: Int) {
         val after = viewModel.hasMessagesAfter(position)
         GrokConfirmDialog.show(
             fragment = this,
             title = getString(R.string.delete_message_title),
-            message = getString(if (after) R.string.rp_delete_one_body else R.string.rp_delete_last_body),
+            message = getString(if (after) R.string.delete_one_body else R.string.rp_delete_last_body),
             confirmText = getString(R.string.delete_message_confirm),
-            onConfirm = { viewModel.deleteRpMessageOnly(position) },
+            onConfirm = { viewModel.deleteMessageOnly(position) },
             secondaryText = if (after) getString(R.string.rp_delete_from_here) else null,
             onSecondary = {
                 viewModel.deleteMessageAt(position)
@@ -2454,25 +2454,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             },
             onDeleteMessage = { position ->
                 hideMenu()
-                if (viewModel.isRpMode()) {
-                    confirmRpDelete(position)
-                } else {
-                    GrokConfirmDialog.show(
-                        fragment = this@ChatFragment,
-                        title = getString(R.string.delete_message_title),
-                        message = getString(R.string.delete_message_body),
-                        confirmText = getString(R.string.delete_message_confirm),
-                        onConfirm = {
-                            viewModel.deleteMessageAt(position)
-                            chatRecyclerView.post {
-                                if (chatAdapter.itemCount > 0) {
-                                    layoutManager.scrollToPosition(chatAdapter.itemCount - 1)
-                                }
-                            }
-                            viewModel.autoSaveChat()
-                        }
-                    )
-                }
+                confirmDeleteMessage(position)
             },
             onEditAssistantMessage = { position, currentRawText ->
                 val editFragment = EditMessageFragment.newInstance(position, currentRawText)
@@ -2532,7 +2514,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         chatAdapter.onMessageMenu = { anchor, items -> showMessageMenu(anchor, items) }
         chatAdapter.onBranchMessage = { position -> viewModel.branchRpChat(position + 1) }
         chatAdapter.onRegenerateEarlier = { position -> viewModel.regenerateEarlierRpReply(position) }
-        chatAdapter.onDeleteReply = { position -> hideMenu(); confirmRpDelete(position) }
+        chatAdapter.onDeleteReply = { position -> hideMenu(); confirmDeleteMessage(position) }
         chatRecyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                 // Freeze the ambient field while the list moves: each frame re-blurs the glass.
@@ -2747,6 +2729,14 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                     selectedAudioBytes == null && !photoSendInFlight && viewModel.canContinueRpStory()
                 ) {
                     viewModel.continueRpStory()
+                    return@setOnClickListener
+                }
+                // Main Chat with nothing typed: the button is Continue here too.
+                if (prompt.isEmpty() && pendingFiles.isEmpty() && selectedImageBytes == null &&
+                    selectedAudioBytes == null && !photoSendInFlight && viewModel.canContinueChat()
+                ) {
+                    val continueSystem = substituteVariables(sharedPreferencesHelper.getSelectedSystemMessage().prompt)
+                    viewModel.continueChat(continueSystem)
                     return@setOnClickListener
                 }
                 // RP takes photos only; reject files and audio before file prepend so drafts stay clean.
@@ -4000,6 +3990,9 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
      * The save that drops the turn must not delete that file in the meantime.
      */
     private fun beginEditMessage(position: Int, text: String) {
+        // RP refuses the cut while a reply runs. Opening the composer edit anyway used to
+        // send the replacement as a new turn over the still-live tail, with no branch.
+        if (viewModel.isRpMode() && viewModel.refuseRpCutWhileBusy()) return
         val previousDraft = chatEditText.text?.toString().orEmpty()
         val message = viewModel.chatMessages.value?.getOrNull(position)
         val editPhoto = ScenePhoto.editPhoto(
@@ -6499,15 +6492,15 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             currentTempImageFile != null ||
             selectedAudioBytes != null ||
             photoSendInFlight
-        // RP with nothing typed: the button turns into Continue (fast-forward the story).
-        val canContinue = !hasContent && viewModel.canContinueRpStory()
+        // Nothing typed: the button turns into Continue, in Roleplay and in main Chat.
+        val canContinue = !hasContent && (viewModel.canContinueRpStory() || viewModel.canContinueChat())
         if (canContinue) {
             sendButtonActive = false
             sendChatButton.isEnabled = true
             sendChatButton.setBackgroundResource(R.drawable.bg_send_disabled)
             sendChatButton.iconTint = ColorStateList.valueOf(ContextCompat.getColor(requireContext(), R.color.xai_ink))
             sendChatButton.setIconResource(R.drawable.ic_fast_forward)
-            sendChatButton.contentDescription = getString(R.string.rp_continue)
+            sendChatButton.contentDescription = getString(if (viewModel.isRpMode()) R.string.rp_continue else R.string.chat_continue)
             return
         }
         sendChatButton.contentDescription = getString(R.string.cd_send)
@@ -6993,28 +6986,40 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         rpHomeRefresh?.cancel()
         rpHomeRefresh = viewLifecycleOwner.lifecycleScope.launch {
             val app = requireContext().applicationContext
-            // Normally already open; only a cold first open is worth the hop off Main.
-            val dao = (if (AppDatabase.isOpen()) AppDatabase.getDatabase(app) else withContext(Dispatchers.IO) { AppDatabase.getDatabase(app) }).chatDao()
             val llm = getString(R.string.rp_llm_speaker)
             val none = getString(R.string.rp_home_no_preview)
             val start = getString(R.string.rp_home_start)
             val youWord = getString(R.string.rp_you)
-            val you: (RpCharacter) -> String = { c -> sharedPreferencesHelper.activeRpPersonaNameFor(c.id).ifBlank { youWord } }
-            val heads = RpChatSummaries.build(sessions, characters, emptyMap(), llm, none, start, userNameFor = you)
-            val previews = heads.mapNotNull { row ->
-                val id = row.sessionId ?: return@mapNotNull null
-                val last = dao.getLastMessage(id)
-                val text = last?.let {
-                    RpChatSummaries.rowLine(
-                        it.role,
-                        it.content,
-                        { line -> getString(R.string.rp_home_you, line) },
-                        getString(R.string.history_preview_photo),
-                    )
-                }.orEmpty()
-                id to text
-            }.toMap()
-            home.submit(RpChatSummaries.build(sessions, characters, previews, llm, none, start, userNameFor = you))
+            val photoLabel = getString(R.string.history_preview_photo)
+            val youPrefix = getString(R.string.rp_home_you, "%1\$s")
+            val youLine = { line: String -> youPrefix.replace("%1\$s", line) }
+            // Building rows and parsing previews used to run on Main (the launch had no
+            // dispatcher; only Room's own executor was off-thread), with a full-message
+            // load per character and the whole build done twice. Now: one build off Main,
+            // previews from the 480-char prefix query in one go, rows patched in place.
+            val rows = withContext(Dispatchers.Default) {
+                val dao = (if (AppDatabase.isOpen()) AppDatabase.getDatabase(app) else withContext(Dispatchers.IO) { AppDatabase.getDatabase(app) }).chatDao()
+                val you: (RpCharacter) -> String = { c -> sharedPreferencesHelper.activeRpPersonaNameFor(c.id).ifBlank { youWord } }
+                val heads = RpChatSummaries.build(sessions, characters, emptyMap(), llm, none, start, userNameFor = you)
+                val ids = heads.mapNotNull { it.sessionId }
+                val prefixes = ids.chunked(200).flatMap { dao.lastMessagePrefixes(it) }
+                val previews = prefixes.associate { message ->
+                    // A full (untruncated) prefix parses exactly as the old full load did.
+                    // A cut one goes through History's prefix-safe reader instead of
+                    // showing the raw JSON head.
+                    val text = if (message.content.length < 480) {
+                        RpChatSummaries.rowLine(message.role, message.content, youLine, photoLabel)
+                    } else {
+                        HistoryList.preview(message.role, message.content, youLine, photoLabel)
+                    }
+                    message.sessionId to text
+                }
+                heads.map { row ->
+                    val id = row.sessionId ?: return@map row
+                    row.copy(preview = previews[id].orEmpty().ifBlank { none })
+                }
+            }
+            home.submit(rows)
             updateRpHome()
         }
     }

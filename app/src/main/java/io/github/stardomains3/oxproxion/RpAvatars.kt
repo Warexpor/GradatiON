@@ -25,8 +25,13 @@ object RpAvatars {
     }
 
     fun bind(image: ImageView, monogram: TextView, character: RpCharacter) {
-        val model = photoModel(image, character)
-        bindModel(image, monogram, model, character.name, cacheKey(image, character))
+        // One completeness check per bind: photoModel and cacheKey each ran hasAvatar
+        // (recover + file open) plus avatarFile's mkdirs check, on the main thread.
+        val has = RpAvatarStorage.hasAvatar(image.context, character.id)
+        val file = if (has) RpAvatarStorage.avatarFile(image.context, character.id) else null
+        val model = if (!has) null else character.photoUri?.takeIf { it.isNotBlank() } ?: file
+        val stamp = if (has) file!!.lastModified() else character.updatedAt
+        bindModel(image, monogram, model, character.name, "rp-avatar-${character.id}-$stamp")
     }
 
     fun bindModel(image: ImageView, monogram: TextView, model: Any?, name: String, key: String? = null) {
@@ -51,11 +56,5 @@ object RpAvatars {
                 onError = { _, _ -> monogram.visibility = View.VISIBLE }
             )
         }
-    }
-
-    private fun cacheKey(view: View, character: RpCharacter): String {
-        val file = RpAvatarStorage.avatarFile(view.context, character.id)
-        val stamp = if (RpAvatarStorage.hasAvatar(view.context, character.id)) file.lastModified() else character.updatedAt
-        return "rp-avatar-${character.id}-$stamp"
     }
 }

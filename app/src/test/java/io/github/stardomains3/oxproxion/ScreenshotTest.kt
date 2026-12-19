@@ -1297,6 +1297,81 @@ class ScreenshotTest : ScreenshotHarness() {
         snap(root(a), "chat_demo_reply_dark")
     }
 
+    /** Main Chat Continue adds its own bubble, one-message Delete keeps the rest, and
+     *  hand-editing the newest reply parks the old wording as a branch. */
+    @Test fun mainChatContinueDeleteAndEditBranch() = withChat { a, _ ->
+        val vm = ViewModelProvider(a)[ChatViewModel::class.java]
+        vm.setModel(DemoModel.ID); idle()
+        a.findViewById<android.widget.EditText>(R.id.chatEditText).setText("Hi! What can you do?")
+        a.findViewById<View>(R.id.sendChatButton).performClick()
+        waitFor(30_000) { vm.isAwaitingResponse.value == false && (vm.chatMessages.value?.size ?: 0) >= 2 }
+        idle()
+        org.junit.Assert.assertTrue("empty composer ends on a reply: Continue", vm.canContinueChat())
+        val beforeContinue = vm.chatMessages.value.orEmpty().size
+        org.junit.Assert.assertTrue(vm.continueChat(null))
+        waitFor(30_000) { vm.isAwaitingResponse.value == false && vm.chatMessages.value.orEmpty().size == beforeContinue + 1 }
+        idle()
+        val afterContinue = vm.chatMessages.value.orEmpty()
+        org.junit.Assert.assertEquals("assistant", afterContinue.last().role)
+        org.junit.Assert.assertTrue(
+            "the hidden continue prompt never shows",
+            afterContinue.none { vm.getMessageText(it.content) == RpPromptEngine.CONTINUE_USER_TURN },
+        )
+        val continuationText = vm.getMessageText(afterContinue.last().content)
+        // Delete one message: the first reply goes, the continuation after it stays.
+        vm.deleteMessageOnly(1); idle()
+        val afterDelete = vm.chatMessages.value.orEmpty()
+        org.junit.Assert.assertEquals(beforeContinue, afterDelete.size)
+        org.junit.Assert.assertEquals(continuationText, vm.getMessageText(afterDelete.last().content))
+        // Hand-edit the newest reply: the old wording becomes a branch you can flip back to.
+        val lastIndex = afterDelete.lastIndex
+        vm.updateMessageAt(lastIndex, "Edited continuation."); idle()
+        org.junit.Assert.assertEquals("Edited continuation.", vm.getMessageText(vm.chatMessages.value.orEmpty().last().content))
+        org.junit.Assert.assertEquals(2, vm.getForkNavForMessage(lastIndex)?.totalVariants)
+        vm.navigateFork(-1); idle()
+        org.junit.Assert.assertEquals(
+            "flipping back shows the pre-edit wording, nothing merged in",
+            continuationText, vm.getMessageText(vm.chatMessages.value.orEmpty().last().content),
+        )
+        vm.navigateFork(1); idle()
+        org.junit.Assert.assertEquals("Edited continuation.", vm.getMessageText(vm.chatMessages.value.orEmpty().last().content))
+    }
+
+    /** Leaving a chat mid-stream lets the turn finish and save instead of cancelling it. */
+    @Test fun leavingMidStreamFinishesAndSavesTheReply() = withChat { a, _ ->
+        val vm = ViewModelProvider(a)[ChatViewModel::class.java]
+        vm.setModel(DemoModel.ID); idle()
+        DemoModel.pace = 1f
+        var atLeave = ""
+        try {
+            a.findViewById<android.widget.EditText>(R.id.chatEditText).setText("Tell me about the demo model please.")
+            a.findViewById<View>(R.id.sendChatButton).performClick()
+            waitFor(10_000) { vm.isAwaitingResponse.value == true }
+            atLeave = vm.chatMessages.value.orEmpty().lastOrNull()
+                ?.let { vm.getMessageText(it.content) }.orEmpty()
+            vm.startNewChat()
+            waitFor(30_000) {
+                vm.isAwaitingResponse.value != true && vm.chatMessages.value.orEmpty().isEmpty()
+            }
+        } finally {
+            DemoModel.pace = 0.02f
+        }
+        settle()
+        val saved = kotlinx.coroutines.runBlocking { db.chatDao().getAllSessionsOnce() }
+            .firstOrNull { it.chatMode() == ChatMode.ASK }
+        org.junit.Assert.assertNotNull("the finished reply was saved", saved)
+        vm.loadChat(saved!!.id); settle()
+        val reopened = vm.chatMessages.value.orEmpty()
+        org.junit.Assert.assertEquals("assistant", reopened.last().role)
+        val finalText = vm.getMessageText(reopened.last().content)
+        // The demo rotates scripts between tests, so compare lengths, not wording: the
+        // saved reply ran well past where it was when the chat was left.
+        org.junit.Assert.assertTrue(
+            "saved reply is the finished one (at leave: ${atLeave.length} chars, saved: ${finalText.length})",
+            finalText.length > atLeave.length + 50,
+        )
+    }
+
     @Test fun micHiddenWithoutAnyEngine() {
         // No recognizer and no voice model: nothing to dictate with.
         VoiceInput.deviceAvailableOverride = false

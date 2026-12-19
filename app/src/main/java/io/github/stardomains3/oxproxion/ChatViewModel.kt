@@ -988,23 +988,38 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Cancel overlapping session transitions (load / mode switch / character start / cold restore). */
     private fun beginSessionTransition(block: suspend () -> Unit): Job {
-        // Restore mid-regen first so a truncated hole isn't autosaved into the old session.
-        cancelCurrentRequest(restoreSwipeAlt = true)
-        // The snapshot is taken here. The epoch bump must not drop it: the load waits until it lands.
-        autoSaveChat(allowNetworkTitle = false)
-        sessionEpoch++
-        val epoch = sessionEpoch
-        rpMemoryJob?.cancel() // Its note was written for the chat being left.
         sessionTransitionJob?.cancel()
         val job = viewModelScope.launch {
+            var epoch = -1L
             try {
+                // Leaving a chat used to cancel its turn first and snapshot the truncated
+                // reply as final (or, in RP, discard the partial entirely). Let the turn
+                // finish and land on the transcript it started in, then leave. Stop still
+                // works during the wait: it cancels networkJob itself, this join just wakes.
+                // A second transition cancels only this wait; joining does not propagate
+                // the cancellation to the turn, so the replacement transition waits again.
+                while (networkJob?.isActive == true) {
+                    networkJob?.join()
+                }
+                // Restore mid-regen first so a truncated hole isn't autosaved into the old
+                // session. After a finished or stopped turn this is idle cleanup; it also
+                // still kills prep/rewrite work that never reached the network.
+                cancelCurrentRequest(restoreSwipeAlt = true)
+                // The snapshot is taken here, with the reply landed. The epoch bump must
+                // not drop it: the load waits until it lands.
+                autoSaveChat(allowNetworkTitle = false)
+                sessionEpoch++
+                epoch = sessionEpoch
+                rpMemoryJob?.cancel() // Its note was written for the chat being left.
                 // The leaving chat's snapshot is already queued. Land it before this block
                 // changes mode, character, or the open transcript.
                 awaitPendingSaves()
                 block()
             } finally {
-                // The cold-start launch skips ready when a transition cancels it.
-                if (epoch == sessionEpoch) markSessionReady()
+                // The cold-start launch skips ready when a transition cancels it. A
+                // transition cancelled while still waiting for its turn never bumped the
+                // epoch (epoch stays -1) and its replacement owns the ready mark.
+                if (epoch >= 0 && epoch == sessionEpoch) markSessionReady()
             }
         }
         sessionTransitionJob = job
@@ -2129,6 +2144,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val messageToUpdate = currentList[position]
         val updatedMessage = RpContinuation.withWords(messageToUpdate, newContent)
+        // Main Chat, hand-editing the newest reply: the old wording becomes a branch
+        // instead of vanishing, and the edit is the live tail. (It is the last message,
+        // so nothing after it moves into the branch.) Roleplay already keeps the old
+        // wording as a swipe version, so it stays an in-place edit there.
+        if (!isRpMode() && messageToUpdate.role == "assistant" &&
+            position == currentList.lastIndex &&
+            newContent != getMessageText(messageToUpdate.content)
+        ) {
+            stashAndTruncateFrom(position, anchorAssistantIndex = position)
+            val after = (_chatMessages.value?.toMutableList() ?: mutableListOf()).also { it.add(updatedMessage) }
+            _chatMessages.value = after
+            autoSaveChat()
+            return
+        }
         val newList = currentList.toMutableList()
         newList[position] = updatedMessage
         _chatMessages.value = newList
@@ -2683,17 +2712,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startNewChat() {
-        // Abort in-flight load/restore so it cannot resurrect a cleared transcript.
-        // Drop a partial reply first, then snapshot what remains, then leave.
-        cancelCurrentRequest(restoreSwipeAlt = false)
-        autoSaveChat(allowNetworkTitle = false)
-        sessionTransitionJob?.cancel()
-        sessionTransitionJob = null
-        sessionEpoch++
-        rpMemoryJob?.cancel()
-        clearOpenTranscript()
-        // The launch job skips its own ready when this bump wins. Publish the cleared id.
-        markSessionReady()
+        // Through the transition funnel like every other leave: an in-flight turn finishes
+        // and is saved before the transcript clears, instead of being cancelled and
+        // snapshotted truncated. The transition owns the epoch bump and the ready mark.
+        beginSessionTransition {
+            clearOpenTranscript()
+        }
     }
 
     /** Ask: empty thread. RP: reinject active character greeting when applicable. */
@@ -2964,13 +2988,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         autoSaveChat()
     }
 
+    /** Roleplay's Delete by its old name; both modes delete one message the same way now. */
+    fun deleteRpMessageOnly(index: Int) = deleteMessageOnly(index)
+
     /**
-     * Roleplay's Delete: only the message at [index] goes. The story after it stays, and an
-     * earlier reply's versions move up with their reply.
+     * Delete one message: only the message at [index] goes, everything after it stays, and
+     * an earlier reply's versions move up with their reply. Branches below the cut shift
+     * with it ([shiftForkAfterRemoval]).
      */
-    fun deleteRpMessageOnly(index: Int) {
+    fun deleteMessageOnly(index: Int) {
         val size = _chatMessages.value?.size ?: return
-        if (!isRpMode() || index < 0 || index >= size || refuseRpCutWhileBusy()) return
+        if (index < 0 || index >= size || refuseRpCutWhileBusy()) return
         stopTurnBeforeCut()
         val current = _chatMessages.value?.toMutableList() ?: return
         if (index >= current.size) return
@@ -3063,13 +3091,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      * Roleplay's Edit: the story from this line on becomes a branch, the same as Chat's Edit,
      * so the line can be flipped back with everything after it. Cancel puts it all back.
      */
-    fun truncateForRpEdit(startIndex: Int, draft: String = "") {
-        val size = _chatMessages.value?.size ?: return
-        if (startIndex < 0 || startIndex >= size || refuseRpCutWhileBusy()) return
+    fun truncateForRpEdit(startIndex: Int, draft: String = ""): Boolean {
+        val size = _chatMessages.value?.size ?: return false
+        if (startIndex < 0 || startIndex >= size || refuseRpCutWhileBusy()) return false
         stashAndTruncateFrom(startIndex, anchorAssistantIndex = -1)
         openComposerEdit(draft)
         clampRpMemoryWatermark()
         autoSaveChat()
+        return true
     }
 
     private fun syncRpSwipeAfterTranscriptChange() {
@@ -3187,9 +3216,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (_hasChatFork.value != true || forkIndex < 0 || target !in forkBranches.indices) return
         if (target == forkActive || forkBranches[target].isEmpty()) return
         val current = _chatMessages.value?.toMutableList() ?: return
+        // A cut past the end of the transcript no longer lines up with these branches.
+        // Coercing it used to splice the parked tail after the whole live transcript and
+        // autosave the hybrid. Refuse the switch instead of merging two branches.
+        if (forkIndex > current.size) return
         preCut = null
         lastCutIndex = -1
-        val safeIndex = forkIndex.coerceIn(0, current.size)
+        val safeIndex = forkIndex
         val prefix = current.take(safeIndex)
         val activeTail = current.drop(safeIndex)
             .filterNot { isAssistantPlaceholder(it) }
@@ -5326,6 +5359,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun continueRpStory(): Boolean = sendRpUserMessage("", continueBeat = true)
 
+    /**
+     * True when a "continue" beat makes sense in main Chat: not awaiting, no open composer
+     * Edit (its cut transcript is waiting for the replacement line), and the thread ends
+     * on a real reply to carry on from.
+     */
+    fun canContinueChat(): Boolean {
+        if (isRpMode() || _isAwaitingResponse.value == true || isComposerEditOpen()) return false
+        val last = _chatMessages.value.orEmpty().lastOrNull() ?: return false
+        return last.role == "assistant" && !isAssistantPlaceholder(last)
+    }
+
+    /**
+     * Continue in main Chat: the model carries on from its last reply in a new bubble. The
+     * hidden prompt rides in the API request only (the thread ends on a reply, which is
+     * exactly the case sendUserMessage adds it there); the transcript never shows it, and
+     * on the wire the pieces sew back into one assistant turn.
+     */
+    fun continueChat(systemMessage: String?): Boolean {
+        if (!canContinueChat()) return false
+        return sendUserMessage(
+            JsonPrimitive(RpPromptEngine.CONTINUE_USER_TURN),
+            systemMessage,
+            continueBeat = true,
+        )
+    }
+
     /** [imageUrl]: a photo for the scene as a data URL, sent with the words (or alone). */
     fun sendRpUserMessage(
         rawText: String,
@@ -5803,6 +5862,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun truncateWithoutFork(startIndex: Int) {
         val current = _chatMessages.value?.toMutableList() ?: return
         if (startIndex < 0 || startIndex >= current.size) return
+        // Cutting below the fork's own cut would leave forkIndex pointing into the new
+        // tail, and a later branch switch would splice the parked tail after messages
+        // from this branch. The parked branches hang off the turns being cut: drop them,
+        // the same call deleteMessageAt makes below its cut.
+        if (forkIndex >= 0 && startIndex < forkIndex) {
+            val parked = forkPictureNames()
+            clearForkMemory()
+            persistForkToPrefs()
+            deleteUnusedScenePhotos(parked)
+        }
         current.subList(startIndex, current.size).clear()
         _chatMessages.value = current
     }

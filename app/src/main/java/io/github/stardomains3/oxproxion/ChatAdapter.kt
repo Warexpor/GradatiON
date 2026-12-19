@@ -324,6 +324,9 @@ class ChatAdapter(
         userRenderCache.clear()
         inlinePhotos.evictAll()
         collapsedStates.clear()
+        // An expanded action row belongs to the chat it was tapped in. The row key is
+        // content-derived, so the same words in the next chat would reopen it there.
+        userActionsExpanded.clear()
         resetStreamRender()
         streamRevealBoundHolder = null
     }
@@ -1084,22 +1087,12 @@ class ChatAdapter(
             }
             messageContainer.setOnClickListener(tapToggle)
             messageTextView.setOnClickListener(tapToggle)
+            // No hold-to-copy on the words: the copy button in the action row is the only
+            // copy path for a user message. Holding the bubble does nothing.
             val longClick = AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_LONG_CLICK
-            if (rawUserContent.isNotBlank()) {
-                // Hold the words to copy them all. A hold on a link does not copy the message.
-                messageTextView.setOnLongClickListener {
-                    if (messageTextView.gestureOnClickableSpan) return@setOnLongClickListener false
-                    copyFullMessage(rawUserContent)
-                    true
-                }
-                ViewCompat.replaceAccessibilityAction(
-                    messageTextView, longClick, itemView.context.getString(R.string.cd_copy_text), null
-                )
-            } else {
-                messageTextView.setOnLongClickListener(null)
-                messageTextView.isLongClickable = false
-                ViewCompat.replaceAccessibilityAction(messageTextView, longClick, null, null)
-            }
+            messageTextView.setOnLongClickListener(null)
+            messageTextView.isLongClickable = false
+            ViewCompat.replaceAccessibilityAction(messageTextView, longClick, null, null)
 
             if (pos >= 0 && message.role == "user") {
                 val displayMetrics = itemView.resources.displayMetrics
@@ -1818,7 +1811,7 @@ class ChatAdapter(
                 // The newest reply has its own Regenerate. One with the story after it gets a version in place.
                 canRegenerateHere = isRpMode && !isThinking && !isError && position > 0 &&
                     regenerateButton.visibility != View.VISIBLE,
-                canDelete = isRpMode && !isThinking && position > 0,
+                canDelete = !isThinking && position > 0,
             )
 
             ttsButton.setOnClickListener {

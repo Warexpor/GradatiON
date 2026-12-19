@@ -46,6 +46,7 @@
     <string name="delete_message_title">Delete message?</string>
     <string name="delete_message_body">This message and everything after it will be removed from the chat.</string>
     <string name="delete_message_confirm">Delete</string>
+    <string name="delete_one_body">Only this message will be removed. Everything after it stays.</string>
     <string name="rp_delete_one_body">Only this message goes. The story after it stays.</string>
     <string name="rp_delete_last_body">This message will be removed from the chat.</string>
     <string name="rp_delete_from_here">Delete this and everything after</string>
@@ -566,6 +567,7 @@
     <string name="rp_plus_a11y">Scene tools: photo, camera, reminder, controls</string>
     <string name="rp_you">you</string>
     <string name="rp_continue">Continue the story</string>
+    <string name="chat_continue">Continue</string>
     <string name="rp_panel_memory">Memory</string>
     <string name="rp_panel_persona">Persona</string>
     <string name="rp_panel_style">Style</string>
