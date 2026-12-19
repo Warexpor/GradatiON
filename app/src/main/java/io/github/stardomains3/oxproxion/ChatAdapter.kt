@@ -436,6 +436,10 @@ class ChatAdapter(
         if (newMessages.isEmpty()) {
             acceptStreamFrames = false
             messages.clear()
+            // A blank thread (new chat, fresh greeting) is a chat switch too: expanded
+            // action rows from the last chat must not reopen on matching words here.
+            // clearCache() covers loads, but blank paths never raise isChatLoading.
+            userActionsExpanded.clear()
             resetStreamRender()
             streamRevealBoundHolder = null
             notifyDataSetChanged()

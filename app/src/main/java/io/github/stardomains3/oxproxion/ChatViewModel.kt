@@ -1427,6 +1427,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 sessionDeferred.await() to messagesDeferred.await()
             }
 
+            // The previous chat used to stay on screen through the parse below, so opening
+            // another chat showed it for a moment at full length. The new rows are in hand
+            // now: clear the old transcript (and its fork/swipe state) before parsing.
+            // A failed fetch above never reaches here, so a broken open keeps the old chat.
+            if (previousSessionId != sessionId) {
+                _chatMessages.value = emptyList()
+                clearForkMemory()
+                clearRpSwipeMemory()
+            }
+
             assignOpenSession(sessionId)
             draftRpFacts = null
             // Off the main thread: a long chat with photos is megabytes of JSON, and parsing it
@@ -2999,6 +3009,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteMessageOnly(index: Int) {
         val size = _chatMessages.value?.size ?: return
         if (index < 0 || index >= size || refuseRpCutWhileBusy()) return
+        // Deleting an earlier message while a reply streams would cancel the turn (RP
+        // refuses the cut outright; main Chat had no guard) and save the partial as the
+        // finished reply, against the dialog's promise. The streaming row itself and
+        // everything after the turn are not this case: index is below the streaming row.
+        if (_isAwaitingResponse.value == true && streamingAssistantIndex >= 0 && index < streamingAssistantIndex) {
+            _toastUiEvent.value = Event(str(R.string.rp_wait_for_reply))
+            return
+        }
         stopTurnBeforeCut()
         val current = _chatMessages.value?.toMutableList() ?: return
         if (index >= current.size) return
@@ -3480,12 +3498,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return if (model != null) ModelNames.withoutProvider(model.displayName, model.apiIdentifier)
         else ModelNames.idWithoutProvider(apiIdentifier)
     }
+    /** True while a load / new-chat / mode-switch transition is still settling. */
+    fun isSessionTransitionActive(): Boolean = sessionTransitionJob?.isActive == true
+
+    /**
+     * Run [block] once no session transition is live. A clear-chat handoff starts a new
+     * chat and posts its text in the same call stack; posting at once filled (or autosent
+     * into) the chat being left, and the send was refused as "still opening". Re-checking
+     * the current transition job waits out replacements too.
+     */
+    private fun afterSessionTransition(block: () -> Unit) {
+        if (!isSessionTransitionActive()) {
+            block()
+            return
+        }
+        viewModelScope.launch {
+            while (sessionTransitionJob?.isActive == true) {
+                sessionTransitionJob?.join()
+            }
+            block()
+        }
+    }
+
     fun consumeSharedText(text: String) {
-        _sharedText.value = text
+        afterSessionTransition { _sharedText.value = text }
     }
     fun consumeSharedTextautosend(text: String) {
         // Carry the text on the autosend event so Send isn't clicked before the composer updates.
-        _autosendEvent.value = Event(text)
+        afterSessionTransition { _autosendEvent.value = Event(text) }
     }
     fun textConsumed() {
         _sharedText.value = null
@@ -5367,7 +5407,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun canContinueChat(): Boolean {
         if (isRpMode() || _isAwaitingResponse.value == true || isComposerEditOpen()) return false
         val last = _chatMessages.value.orEmpty().lastOrNull() ?: return false
-        return last.role == "assistant" && !isAssistantPlaceholder(last)
+        return last.role == "assistant" && !isAssistantPlaceholder(last) && !isErrorBubble(last)
     }
 
     /**

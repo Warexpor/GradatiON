@@ -303,6 +303,35 @@ class ScreenshotTest : ScreenshotHarness() {
         }
     }
 
+    /** New Chat from a saved thread parks its unsent line on that thread, even though the
+     *  switch itself now lands asynchronously (a synchronous wipe used to blank it). */
+    @Test fun newChatKeepsTheSavedThreadsDraft() {
+        try {
+            withChat { a, _ ->
+                seedHistory()
+                val target = kotlinx.coroutines.runBlocking {
+                    db.chatDao().getAllSessionsOnce().first { it.title.contains("attention") }
+                }
+                val vm = ViewModelProvider(a)[ChatViewModel::class.java]
+                vm.loadChat(target.id); settle()
+                val input = a.findViewById<android.widget.EditText>(R.id.chatEditText)
+                input.setText("unsent line for this thread"); idle()
+                a.findViewById<View>(R.id.resetChatButton).performClick(); settle()
+                val drafts = SharedPreferencesHelper(a).getAskComposerDrafts()
+                org.junit.Assert.assertEquals(
+                    "unsent line for this thread", ComposerDrafts.text(drafts, target.id),
+                )
+                vm.loadChat(target.id); settle()
+                org.junit.Assert.assertEquals("unsent line for this thread", input.text.toString())
+            }
+        } finally {
+            val ctx = ApplicationProvider.getApplicationContext<Application>()
+            SharedPreferencesHelper(ctx).saveAskComposerDrafts(emptyMap())
+            SharedPreferencesHelper(ctx).saveComposerDraft(ChatMode.ASK, "")
+            SharedPreferencesHelper(ctx).saveRpDraftSessionId(ChatMode.ASK, null)
+        }
+    }
+
     @Test fun historyDark() = withChat { a, _ ->
         seedHistory()
         a.findViewById<View>(R.id.openSavedChatsButton).performClick(); settle()
@@ -1308,7 +1337,8 @@ class ScreenshotTest : ScreenshotHarness() {
         idle()
         org.junit.Assert.assertTrue("empty composer ends on a reply: Continue", vm.canContinueChat())
         val beforeContinue = vm.chatMessages.value.orEmpty().size
-        org.junit.Assert.assertTrue(vm.continueChat(null))
+        // Through the button, not the ViewModel: this is the wiring a tap actually takes.
+        a.findViewById<View>(R.id.sendChatButton).performClick()
         waitFor(30_000) { vm.isAwaitingResponse.value == false && vm.chatMessages.value.orEmpty().size == beforeContinue + 1 }
         idle()
         val afterContinue = vm.chatMessages.value.orEmpty()
@@ -1346,7 +1376,13 @@ class ScreenshotTest : ScreenshotHarness() {
         try {
             a.findViewById<android.widget.EditText>(R.id.chatEditText).setText("Tell me about the demo model please.")
             a.findViewById<View>(R.id.sendChatButton).performClick()
-            waitFor(10_000) { vm.isAwaitingResponse.value == true }
+            // Awaiting flips synchronously, before first token. Wait until real reply text
+            // is actually streaming, so this leaves mid-reply, not mid-thinking.
+            waitFor(15_000) {
+                val last = vm.chatMessages.value.orEmpty().lastOrNull()
+                last != null && last.role == "assistant" &&
+                    vm.getMessageText(last.content).length > 100
+            }
             atLeave = vm.chatMessages.value.orEmpty().lastOrNull()
                 ?.let { vm.getMessageText(it.content) }.orEmpty()
             vm.startNewChat()
@@ -1370,6 +1406,28 @@ class ScreenshotTest : ScreenshotHarness() {
             "saved reply is the finished one (at leave: ${atLeave.length} chars, saved: ${finalText.length})",
             finalText.length > atLeave.length + 50,
         )
+    }
+
+    /** A clear-chat autosend handoff sent right after New Chat waits for the switch to
+     *  land, then sends into the fresh chat instead of being refused as "still opening". */
+    @Test fun clearChatAutosendLandsInTheFreshChat() = withChat { a, _ ->
+        val vm = ViewModelProvider(a)[ChatViewModel::class.java]
+        seedConversation(a); idle()
+        vm.setModel(DemoModel.ID); idle()
+        vm.startNewChat()
+        vm.consumeSharedTextautosend("hello from share")
+        waitFor(30_000) {
+            vm.chatMessages.value.orEmpty().any {
+                vm.getMessageText(it.content) == "hello from share"
+            }
+        }
+        waitFor(30_000) {
+            vm.isAwaitingResponse.value == false &&
+                vm.chatMessages.value.orEmpty().lastOrNull()?.role == "assistant"
+        }
+        val messages = vm.chatMessages.value.orEmpty()
+        org.junit.Assert.assertEquals(2, messages.size)
+        org.junit.Assert.assertEquals("user", messages.first().role)
     }
 
     @Test fun micHiddenWithoutAnyEngine() {

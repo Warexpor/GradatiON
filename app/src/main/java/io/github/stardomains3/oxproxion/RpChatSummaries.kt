@@ -157,6 +157,14 @@ object RpChatSummaries {
         return if (photoLabel.isNotBlank() && MessageContent.hasImage(element)) photoLabel else ""
     }
 
+    /**
+     * The same folding as [previewOf], for text already extracted from a stored message.
+     * A truncated prefix (the RP list reads only 480 chars) comes back through History's
+     * prefix-safe reader, whose fold has no entity or `<br>` handling; running it through
+     * here keeps one-line previews reading the same either way.
+     */
+    fun foldLine(text: String): String = foldMarkdown(text)
+
     private fun parsed(storedContent: String) =
         try {
             json.parseToJsonElement(storedContent)

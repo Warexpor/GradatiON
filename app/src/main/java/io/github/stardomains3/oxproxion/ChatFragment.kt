@@ -2299,20 +2299,22 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         followStream = true
         rv.stopScroll()
         val screen = rv.height
-        // The scroll range is an estimate while rows of very different heights are unmeasured, so
-        // one glide can stop half a screen short. Check where it landed and finish the job.
-        fun glide(attempt: Int = 0) {
+        // Glide at the last row itself, not by an estimated pixel count. A by-distance
+        // scroll stops short whenever rows resize mid-glide (a markdown reply settling,
+        // a photo landing), and the old retry loop finished those with an instant snap
+        // on its last attempt. A position-targeted scroller re-aims on every layout
+        // pass and lands exactly at the end on the first try.
+        fun glide() {
+            if (!isAdded) return
             val left = remainingBelow()
             if (left <= 0 && !rv.canScrollVertically(1)) return
-            if (attempt >= 3) {
-                layoutManager.scrollToPositionWithOffset(last, -1000000)
-                return
-            }
             val ms = (380 + 180 * left.coerceAtLeast(0) / screen.toFloat()).toInt().coerceIn(380, 680)
-            rv.smoothScrollBy(0, left.coerceAtLeast(screen / 2), Motion.iosOut, ms)
-            rv.postDelayed({
-                if (isAdded && rv.canScrollVertically(1)) glide(attempt + 1)
-            }, ms + 60L)
+            val scroller = object : androidx.recyclerview.widget.LinearSmoothScroller(requireContext()) {
+                override fun getVerticalSnapPreference(): Int = SNAP_TO_END
+                override fun calculateSpeedPerPixel(displayMetrics: android.util.DisplayMetrics): Float =
+                    ms.toFloat() / left.coerceAtLeast(1)
+            }.apply { targetPosition = last }
+            layoutManager.startSmoothScroll(scroller)
         }
         if (remainingBelow() > screen * 3) {
             rv.animate().cancel()
@@ -2601,13 +2603,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
         val previous = viewModel.getCurrentSessionId()
         viewModel.startFreshChatForCurrentMode()
         finishNewChatComposer(previous)
-        // A switch parks the photo on the chat we left. The same unsaved slot is a wipe.
-        if (viewModel.getCurrentSessionId() == previous) {
-            forgetStagedAttachment(previous)
-            clearStagedAttachment(discardSceneFile = true)
-            pendingFiles.clear()
-            updateAttachmentButton()
-        }
+        discardStagedForNewChat(previous)
         chatAdapter.clearCache()
     }
 
@@ -2622,10 +2618,30 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             chatEditText.text.clear()
             return
         }
+        // Leaving a saved thread: the new-chat transition lands asynchronously, so the
+        // field still belongs to the old thread here. Clearing and parking "" now would
+        // wipe its unsent draft; the open-session observer parks it when the switch
+        // lands and shows the new thread's (empty) field.
+        if (previousId != null && viewModel.isSessionTransitionActive()) return
         if (viewModel.getCurrentSessionId() == previousId) {
             askComposerDirty = true
             chatEditText.setText("")
             parkAskDraft(previousId)
+        }
+    }
+
+    /**
+     * Drop the staged attachment only when the new chat landed in the same unsaved slot.
+     * A switch parks the photo on the chat left behind, so while a saved thread's
+     * transition is still pending this must not run: the observer parks it on landing.
+     */
+    private fun discardStagedForNewChat(previous: Long?) {
+        if (previous != null && !viewModel.isRpMode() && viewModel.isSessionTransitionActive()) return
+        if (viewModel.getCurrentSessionId() == previous) {
+            forgetStagedAttachment(previous)
+            clearStagedAttachment(discardSceneFile = true)
+            pendingFiles.clear()
+            updateAttachmentButton()
         }
     }
 
@@ -3146,12 +3162,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             val previous = viewModel.getCurrentSessionId()
             viewModel.startFreshChatForCurrentMode()
             finishNewChatComposer(previous)
-            if (viewModel.getCurrentSessionId() == previous) {
-                forgetStagedAttachment(previous)
-                clearStagedAttachment(discardSceneFile = true)
-                pendingFiles.clear()
-                updateAttachmentButton()
-            }
+            discardStagedForNewChat(previous)
             chatAdapter.clearCache()
             activity?.moveTaskToBack(true) ?: false
             true
@@ -3165,12 +3176,7 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             val previous = viewModel.getCurrentSessionId()
             viewModel.startFreshChatForCurrentMode()
             finishNewChatComposer(previous)
-            if (viewModel.getCurrentSessionId() == previous) {
-                forgetStagedAttachment(previous)
-                clearStagedAttachment(discardSceneFile = true)
-                pendingFiles.clear()
-                updateAttachmentButton()
-            }
+            discardStagedForNewChat(previous)
             chatAdapter.clearCache()
             activity?.moveTaskToBack(true) ?: false
             true
@@ -7010,7 +7016,9 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
                     val text = if (message.content.length < 480) {
                         RpChatSummaries.rowLine(message.role, message.content, youLine, photoLabel)
                     } else {
-                        HistoryList.preview(message.role, message.content, youLine, photoLabel)
+                        RpChatSummaries.foldLine(
+                            HistoryList.preview(message.role, message.content, youLine, photoLabel)
+                        )
                     }
                     message.sessionId to text
                 }
@@ -7341,7 +7349,14 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
             add(RpCharacterPanel.Tile(R.string.rp_panel_history, RpTileArt.Kind.HISTORY) {
                 pushRp(RpChatHistoryFragment.newInstance(cast?.id))
             })
-            add(RpCharacterPanel.Tile(R.string.rp_panel_memory, RpTileArt.Kind.MEMORY, on = hasMemory || viewModel.currentRpFacts().isNotBlank()) {
+            // The tile says when auto facts are off (paused here, or off in Style), so the
+            // state is visible before opening the page that holds the switch.
+            val factsOff = viewModel.isRpFactsPausedHere() || !sharedPreferencesHelper.isRpAutoMemory()
+            add(RpCharacterPanel.Tile(
+                R.string.rp_panel_memory, RpTileArt.Kind.MEMORY,
+                on = hasMemory || viewModel.currentRpFacts().isNotBlank(),
+                preview = if (factsOff) getString(R.string.rp_facts_paused_state) else null,
+            ) {
                 pushRp(RpMemoryFragment.newInstance(memoryId, title))
             })
             add(RpCharacterPanel.Tile(

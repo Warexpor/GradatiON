@@ -1,3 +1,13 @@
+# Handoff (2026-12-19, second phone batch + review of the first)
+
+Both batches are on `dev` locally (first batch committed, second batch these changes; neither pushed). Verified here: `assembleDev`, logic suite (same 6 pre-existing Windows failures), RpScreenshotTest, and the touched ScreenshotTest methods incl. four new regression tests.
+
+- Opening another chat no longer shows the previous transcript: `loadChatInternal` clears messages/fork/swipe once the new rows are fetched, before parsing. A failed fetch still leaves the old chat up.
+- Jump-to-bottom glides at the last row with a position-targeted LinearSmoothScroller (SNAP_TO_END) instead of an estimated pixel distance with a retry loop that ended in an instant snap. The far-distance fade-and-cut opening is unchanged.
+- Facts controls already existed (Memory page: Update facts now, Rebuild, Undo, Pause in this chat; global switch on the Style page). The Memory panel tile now shows "Facts paused" when auto facts are off here or globally, so the state reads at a glance.
+- Independent reviews of the first batch (two same-model subagents, VM and UI halves) found, and this batch fixes: New Chat from a saved thread no longer wipes its parked draft/staged photo while the async transition is pending (the open-session observer parks them on landing; `discardStagedForNewChat` guards the three call sites); clear-chat share/preset handoffs defer `consumeSharedText[autosend]` until the transition lands, so the send is not refused as "still opening"; single-message Delete in main Chat refuses while a reply streams instead of cancelling it; Continue is not offered on an error bubble; expanded user action rows also clear on blank-thread paths (`setMessages` empty branch); truncated RP-home previews keep entity/`<br>` folding (`RpChatSummaries.foldLine`); new tests drive Continue through the send button and leave mid-stream only after real reply text arrives.
+- Phone checks: open one long chat then another (no ghost of the first); jump-to-bottom from the top of a long chat (one glide, lands at the end); pause facts on the Memory page and reopen the panel (tile says Facts paused); share text with clear-chat into a fresh chat; New Chat from a saved thread with an unsent line and a staged photo (both still there on reopen).
+
 # Handoff (2026-12-19, owner's phone bug list)
 
 Owner-reported round, all on `dev` (not pushed; phone check pending). Verified here: `assembleDev` (minified + lintVital), logic suite (1443 tests; only the 6 pre-existing Windows failures in DatabaseMigrationTest/ScenePhotoTest, confirmed identical on the clean tree), ScreenshotTest (160, incl. two new tests) and RpScreenshotTest.

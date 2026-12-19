@@ -489,6 +489,7 @@
     <string name="rp_facts_undo">Undo the last change</string>
     <string name="rp_facts_undo_sub">Puts the facts from before it in the field. Save keeps them.</string>
     <string name="rp_facts_pause">Pause updates in this chat</string>
+    <string name="rp_facts_paused_state">Facts paused</string>
     <string name="rp_facts_pause_sub">The facts stay as they are until you turn this off</string>
     <string name="rp_facts_working">Updating facts…</string>
     <string name="rp_facts_updated">Facts updated</string>
