@@ -39,6 +39,17 @@ data class ExportedChatSession(
     /** True when Edit had cut a turn. Null means the backup does not say. */
     val forkEditing: Boolean? = null,
     val forkEditDraft: String? = null,
+    /**
+     * The rest of the facts state [facts] travels with: the one-step-back copy Undo
+     * restores, whether auto updates are paused in this chat, and how many turns the
+     * facts already cover. Null means the backup does not carry them.
+     */
+    val factsPrev: String? = null,
+    val factsPaused: Boolean? = null,
+    val factsRunAt: Int? = null,
+    /** Where an open Edit cut, and which branch it came from. Null means not carried. */
+    val forkEditCut: Int? = null,
+    val forkEditFrom: Int? = null,
 )
 
 @Serializable
@@ -68,6 +79,11 @@ internal object ChatBackupWriter {
         draft: String? = null,
         forkEditing: Boolean? = null,
         forkEditDraft: String? = null,
+        factsPrev: String? = null,
+        factsPaused: Boolean? = null,
+        factsRunAt: Int? = null,
+        forkEditCut: Int? = null,
+        forkEditFrom: Int? = null,
         emitMessages: suspend (emit: suspend (ChatMessage) -> Unit) -> Unit,
     ) {
         out.append("{\"title\":")
@@ -118,6 +134,23 @@ internal object ChatBackupWriter {
         if (forkEditing == true) {
             out.append(",\"forkEditing\":true,\"forkEditDraft\":")
             out.append(json.encodeToString(forkEditDraft.orEmpty()))
+        }
+        if (!factsPrev.isNullOrBlank()) {
+            out.append(",\"factsPrev\":")
+            out.append(json.encodeToString(factsPrev))
+        }
+        if (factsPaused == true) out.append(",\"factsPaused\":true")
+        if (factsRunAt != null && factsRunAt > 0) {
+            out.append(",\"factsRunAt\":")
+            out.append(factsRunAt.toString())
+        }
+        if (forkEditCut != null && forkEditCut >= 0) {
+            out.append(",\"forkEditCut\":")
+            out.append(forkEditCut.toString())
+        }
+        if (forkEditFrom != null && forkEditFrom >= 0) {
+            out.append(",\"forkEditFrom\":")
+            out.append(forkEditFrom.toString())
         }
         out.append('}')
     }

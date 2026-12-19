@@ -4,6 +4,7 @@ import io.github.stardomains3.oxproxion.Motion.withGrokStackAnimations
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
@@ -110,6 +111,91 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
                 }
             }
         }
+    }
+
+    private val exportRpBackupLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            result.data?.data?.let { uri ->
+                viewLifecycleOwner.lifecycleScope.launch {
+                    try {
+                        val counts = savedChatsViewModel.exportRpBackupTo(uri)
+                        GlassNotice.show(
+                            requireContext(),
+                            getString(R.string.notice_rp_backup_exported, counts.characters, counts.chats),
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+                    }
+                }
+            }
+        }
+    }
+
+    private val importRpBackupLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val uri = result.data?.data ?: return@registerForActivityResult
+        viewLifecycleOwner.lifecycleScope.launch {
+            val scan = try {
+                savedChatsViewModel.scanRpBackup(uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RpBackupException) {
+                if (isAdded) GlassNotice.show(requireContext(), rpBackupErrorText(e))
+                return@launch
+            } catch (_: Throwable) {
+                if (isAdded) GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+                return@launch
+            }
+            if (!isAdded) return@launch
+            if (scan.charactersOverwrite > 0 || scan.lorebooksOverwrite > 0) {
+                GrokConfirmDialog.show(
+                    fragment = this@SettingsDetailFragment,
+                    title = getString(R.string.rp_backup_import_title),
+                    message = getString(
+                        R.string.rp_backup_import_body,
+                        scan.charactersOverwrite,
+                        scan.charactersTotal,
+                        scan.lorebooksOverwrite,
+                        scan.lorebooksTotal,
+                        scan.chats,
+                    ),
+                    confirmText = getString(R.string.rp_backup_import_confirm),
+                    onConfirm = { runRpBackupImport(uri) },
+                    destructive = false,
+                )
+            } else {
+                runRpBackupImport(uri)
+            }
+        }
+    }
+
+    private fun runRpBackupImport(uri: Uri) {
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val counts = savedChatsViewModel.importRpBackup(uri)
+                if (isAdded) {
+                    GlassNotice.show(
+                        requireContext(),
+                        getString(R.string.notice_rp_backup_imported, counts.characters, counts.chats),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: RpBackupException) {
+                if (isAdded) GlassNotice.show(requireContext(), rpBackupErrorText(e))
+            } catch (_: Throwable) {
+                if (isAdded) GlassNotice.show(requireContext(), getString(R.string.notice_rp_backup_failed))
+            }
+        }
+    }
+
+    private fun rpBackupErrorText(e: RpBackupException): String = when (e.kind) {
+        RpBackupException.Kind.BadFormat -> getString(R.string.notice_rp_backup_bad_file)
+        RpBackupException.Kind.TooNew -> getString(R.string.notice_rp_backup_newer)
+        RpBackupException.Kind.TooLarge ->
+            getString(R.string.import_error_too_large, e.limitBytes / (1024 * 1024))
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -378,6 +464,8 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
         }
         view.findViewById<View>(R.id.importHistoryButton).setOnClickListener { importChats() }
         view.findViewById<View>(R.id.exportHistoryButton).setOnClickListener { exportChats() }
+        view.findViewById<View>(R.id.exportRpBackupButton).setOnClickListener { exportRpBackup() }
+        view.findViewById<View>(R.id.importRpBackupButton).setOnClickListener { importRpBackup() }
         view.findViewById<View>(R.id.helpButton).setOnClickListener { open(HelpFragment()) }
         view.findViewById<View>(R.id.licensesButton).setOnClickListener { open(LicenseListFragment()) }
     }
@@ -769,6 +857,32 @@ class SettingsDetailFragment : Fragment(R.layout.fragment_settings_detail) {
             type = "application/json"
         }
         importChatsLauncher.launch(intent)
+    }
+
+    private fun exportRpBackup() {
+        viewLifecycleOwner.lifecycleScope.launch {
+            if (!savedChatsViewModel.hasRpBackupData()) {
+                GlassNotice.show(requireContext(), getString(R.string.notice_no_rp_backup))
+                return@launch
+            }
+            val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "application/zip"
+                putExtra(Intent.EXTRA_TITLE, "gradation-rp-backup-$date.zip")
+            }
+            exportRpBackupLauncher.launch(intent)
+        }
+    }
+
+    private fun importRpBackup() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            // File managers mislabel zips; let the manifest inside say what it is.
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/octet-stream"))
+        }
+        importRpBackupLauncher.launch(intent)
     }
 
     companion object {

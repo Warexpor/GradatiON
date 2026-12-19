@@ -944,7 +944,17 @@ class SharedPreferencesHelper(context: Context) {
             editor.remove("$KEY_CHAT_FORK_EDIT_FROM_PREFIX$id")
             blobWrites["$KEY_RP_SWIPE_PREFIX$id"] = null
             editor.remove("rp_facts_$id")
+            editor.remove("rp_facts_prev_$id")
+            editor.remove("rp_facts_run_$id")
+            editor.remove("rp_facts_paused_$id")
             if (!entry.facts.isNullOrBlank()) editor.putString("rp_facts_$id", entry.facts)
+            if (!entry.factsPrev.isNullOrBlank()) {
+                editor.putString("rp_facts_prev_$id", entry.factsPrev.take(RpPromptEngine.MEMORY_MAX_CHARS))
+            }
+            if (entry.factsPaused == true) editor.putBoolean("rp_facts_paused_$id", true)
+            if (entry.factsRunAt != null && entry.factsRunAt > 0) {
+                editor.putInt("rp_facts_run_$id", entry.factsRunAt)
+            }
             if (entry.pinned) pins += id else pins -= id
             // A backup from before these fields leaves them null. The removes above already
             // dropped a recycled id's copy. An unreadable blob is written back as it was.
@@ -959,6 +969,12 @@ class SharedPreferencesHelper(context: Context) {
                     "$KEY_CHAT_FORK_EDIT_DRAFT_PREFIX$id",
                     entry.forkEditDraft.orEmpty().take(ComposerDrafts.MAX_CHARS),
                 )
+                if (entry.forkEditCut != null && entry.forkEditCut >= 0) {
+                    editor.putInt("$KEY_CHAT_FORK_EDIT_CUT_PREFIX$id", entry.forkEditCut)
+                }
+                if (entry.forkEditFrom != null && entry.forkEditFrom >= 0) {
+                    editor.putInt("$KEY_CHAT_FORK_EDIT_FROM_PREFIX$id", entry.forkEditFrom)
+                }
             }
             if (!entry.swipeJson.isNullOrBlank()) {
                 blobWrites["$KEY_RP_SWIPE_PREFIX$id"] = entry.swipeJson
@@ -1000,6 +1016,8 @@ class SharedPreferencesHelper(context: Context) {
         clearLorebook: Boolean,
         pendingLorebook: String?,
         clearPendingLorebook: Boolean,
+        personaChoice: RpPersonaChoice? = null,
+        showPersona: Boolean? = null,
     ) {
         if (memory != null) {
             if (memory.isBlank()) editor.remove(rpMemoryKey(characterId))
@@ -1018,6 +1036,15 @@ class SharedPreferencesHelper(context: Context) {
         else if (!pendingLorebook.isNullOrBlank()) {
             editor.putString(pendingLorebookKey(characterId), pendingLorebook.trim())
         }
+        if (personaChoice != null) {
+            // A backup is untrusted: a photo name that is not one of ours is dropped,
+            // never followed out of the persona folder.
+            val safe = personaChoice.copy(
+                photo = personaChoice.photo?.takeIf { RP_PERSONA_PHOTO_FILE.matches(it) },
+            )
+            editor.putString(rpPersonaKey(characterId), json.encodeToString(safe))
+        }
+        if (showPersona != null) editor.putBoolean("rp_show_persona_$characterId", showPersona)
     }
 
     fun saveExpandableInput(enabled: Boolean) {
@@ -2072,5 +2099,12 @@ internal data class ImportedChatMeta(
     /** True when Edit had cut a turn and Cancel still has to put [forkEditDraft] back. */
     val forkEditing: Boolean? = null,
     val forkEditDraft: String? = null,
+    /** Facts extras carried with [facts]. Null means the backup does not carry them. */
+    val factsPrev: String? = null,
+    val factsPaused: Boolean? = null,
+    val factsRunAt: Int? = null,
+    /** Where the open Edit cut, and which branch it came from. */
+    val forkEditCut: Int? = null,
+    val forkEditFrom: Int? = null,
 )
 

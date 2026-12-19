@@ -72,6 +72,8 @@ class RpHubFragment : Fragment() {
                                     BackgroundPhoto.file(app, BackgroundPhoto.slotForCharacter(c.id)),
                                     wallpaperCap,
                                 ),
+                                personaChoice = sidePrefs.getRpPersonaFor(c.id),
+                                showPersona = sidePrefs.isRpShowPersona(c.id),
                             )
                         }
                     }

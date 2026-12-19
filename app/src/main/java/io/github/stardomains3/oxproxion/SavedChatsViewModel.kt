@@ -102,6 +102,11 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
                     draft = ComposerDrafts.text(prefs.getAskComposerDrafts(), session.id).takeIf { it.isNotBlank() },
                     forkEditing = editing.takeIf { it },
                     forkEditDraft = if (editing) prefs.getChatForkEditDraft(session.id).orEmpty() else null,
+                    factsPrev = prefs.getRpFactsPrevious(session.id).takeIf { it.isNotBlank() },
+                    factsPaused = prefs.isRpFactsPaused(session.id).takeIf { it },
+                    factsRunAt = prefs.getRpFactsRunAt(session.id).takeIf { it > 0 },
+                    forkEditCut = if (editing) prefs.getChatForkEditCut(session.id).takeIf { it >= 0 } else null,
+                    forkEditFrom = if (editing) prefs.getChatForkEditFrom(session.id).takeIf { it >= 0 } else null,
                 ) { emit ->
                     repository.forEachMessage(session.id, emit)
                 }
@@ -215,6 +220,11 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
                         draft = exported.draft?.take(ComposerDrafts.MAX_CHARS)?.takeIf { it.isNotBlank() },
                         forkEditing = exported.forkEditing,
                         forkEditDraft = exported.forkEditDraft,
+                        factsPrev = exported.factsPrev,
+                        factsPaused = exported.factsPaused,
+                        factsRunAt = exported.factsRunAt,
+                        forkEditCut = exported.forkEditCut,
+                        forkEditFrom = exported.forkEditFrom,
                     )
                 }
                 val freshIds = fresh.map { it.id }.toSet()
@@ -242,6 +252,79 @@ class SavedChatsViewModel(application: Application) : AndroidViewModel(applicati
             throw e
         } catch (e: Exception) {
             ChatImportResult.Error(app.getString(R.string.import_error_database))
+        }
+    }
+
+    private val rpBackupFile: RpBackupFile by lazy {
+        RpBackupFile(
+            getApplication(),
+            repository,
+            rpRepository,
+            SharedPreferencesHelper(getApplication()),
+        )
+    }
+
+    /** Whether a roleplay backup would hold anything. */
+    suspend fun hasRpBackupData(): Boolean = withContext(Dispatchers.IO) {
+        rpRepository.getAllCharactersOnce().isNotEmpty() ||
+            repository.getAllSessionsOnce().any { it.mode == ChatMode.RP.storageValue }
+    }
+
+    /**
+     * Writes the whole roleplay library (characters, lorebooks, personas, RP chats) as one
+     * ZIP to [uri], through a synced cache file like the chat export. The destination is a
+     * user-chosen folder, so the file survives an uninstall.
+     */
+    suspend fun exportRpBackupTo(uri: Uri): RpBackupCounts {
+        val app = getApplication<Application>()
+        val cache = File(app.cacheDir, "rp-backup-${System.nanoTime()}.zip")
+        var counts = RpBackupCounts()
+        withContext(Dispatchers.IO) {
+            BackupIo.publish(cache, { app.contentResolver.openOutputStream(uri, "wt") }) { stream ->
+                counts = rpBackupFile.writeBackup(stream)
+            }
+        }
+        return counts
+    }
+
+    /** Counts what a picked backup would update, before anything is written. */
+    suspend fun scanRpBackup(uri: Uri): RpBackupScan = withContext(Dispatchers.Default) {
+        withRpBackupZip(uri) { rpBackupFile.scan(it) }
+    }
+
+    /** Imports a picked backup: lorebooks, characters, personas, photos, then chats. */
+    suspend fun importRpBackup(uri: Uri): RpBackupCounts = withContext(Dispatchers.Default) {
+        withRpBackupZip(uri) { rpBackupFile.importBackup(it) }
+    }
+
+    /** Copies the picked file to a temp ZIP for random access, and always removes it. */
+    private suspend fun <T> withRpBackupZip(uri: Uri, block: suspend (java.util.zip.ZipFile) -> T): T {
+        val app = getApplication<Application>()
+        val tmp = File(app.cacheDir, "rp-backup-import-${System.nanoTime()}.zip")
+        try {
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().buffered().use { out ->
+                    val buf = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n == 0) throw java.io.IOException("Backup read returned no bytes")
+                        total += n
+                        if (total > RpBackupFile.MAX_ZIP_BYTES) {
+                            throw RpBackupException(
+                                RpBackupException.Kind.TooLarge, RpBackupFile.MAX_ZIP_BYTES,
+                            )
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            } ?: throw RpBackupException(RpBackupException.Kind.BadFormat)
+            return java.util.zip.ZipFile(tmp).use { block(it) }
+        } catch (e: java.util.zip.ZipException) {
+            throw RpBackupException(RpBackupException.Kind.BadFormat)
+        } finally {
+            tmp.delete()
         }
     }
 

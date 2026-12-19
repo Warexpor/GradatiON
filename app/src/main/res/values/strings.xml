@@ -300,6 +300,8 @@
     <string name="settings_destructive_file_tools">Destructive file tools</string>
     <string name="settings_import_chats">Import chats</string>
     <string name="settings_export_chats">Export chats</string>
+    <string name="settings_export_rp_backup">Export roleplay backup</string>
+    <string name="settings_import_rp_backup">Import roleplay backup</string>
     <string name="settings_help">Help</string>
     <string name="toast_image_removed_no_vision">Image removed. The selected model doesn\'t support images.</string>
     <string name="toast_image_not_supported">This model doesn\'t support images</string>

@@ -54,7 +54,14 @@ data class RpCharacterExport(
      * This character's wallpaper, as a JPEG. Null means a backup from before this field,
      * which must not remove a picture already on the phone. Empty means no wallpaper.
      */
-    val wallpaperBase64: String? = null
+    val wallpaperBase64: String? = null,
+    /**
+     * Your persona with this character. Null leaves the one on the phone; a choice that
+     * is there replaces it whole.
+     */
+    val personaChoice: RpPersonaChoice? = null,
+    /** Whether the persona's portrait and name show over your lines here. Null leaves it. */
+    val showPersona: Boolean? = null
 )
 
 @Serializable
@@ -212,6 +219,8 @@ internal object RpCharacterPrefsBackup {
             clearLorebook = clearLorebook,
             pendingLorebook = pending,
             clearPendingLorebook = clearPending,
+            personaChoice = exported.personaChoice,
+            showPersona = exported.showPersona,
         )
     }
 

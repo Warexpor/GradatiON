@@ -139,6 +139,9 @@ object ScenePhoto {
      * It lives in app files: the cache is cleared out from under a long chat. The message
      * also carries the JPEG, which is what shows if this file is gone.
      */
+    /** The folder every scene photo lives in. Backups read and restore files here by name. */
+    internal fun sceneDir(context: Context): File = File(context.filesDir, DIR).apply { mkdirs() }
+
     fun store(context: Context, jpeg: ByteArray): Uri? = try {
         if (!completeJpeg(jpeg)) return null
         val dir = File(context.filesDir, DIR).apply { mkdirs() }

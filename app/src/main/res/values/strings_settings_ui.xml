@@ -35,6 +35,15 @@
     <string name="notice_search_unavailable">Search isn\'t available</string>
     <string name="notice_chats_exported">Chats exported</string>
     <string name="notice_chats_imported">Chats imported</string>
+    <string name="notice_no_rp_backup">No characters or roleplay chats to back up</string>
+    <string name="notice_rp_backup_exported">Roleplay backup saved: %1$d characters, %2$d chats</string>
+    <string name="notice_rp_backup_imported">Roleplay backup imported: %1$d characters, %2$d chats</string>
+    <string name="notice_rp_backup_failed">Roleplay backup failed</string>
+    <string name="notice_rp_backup_bad_file">That file is not a GradatiON roleplay backup</string>
+    <string name="notice_rp_backup_newer">This backup was made by a newer GradatiON. Update the app first</string>
+    <string name="rp_backup_import_title">Import roleplay backup?</string>
+    <string name="rp_backup_import_body">%1$d of %2$d characters and %3$d of %4$d lorebooks will be updated. %5$d chats will be added as new copies</string>
+    <string name="rp_backup_import_confirm">Import</string>
 
     <string name="preset_edit_create_title">Create preset</string>
     <string name="preset_edit_edit_title">Edit preset</string>

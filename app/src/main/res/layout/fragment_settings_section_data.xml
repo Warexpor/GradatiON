@@ -298,6 +298,58 @@
             android:background="@color/xai_hairline" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/exportRpBackupButton"
+            style="@style/Widget.Grokion.Button.Text"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="start|center_vertical"
+            android:minHeight="56dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="@string/settings_export_rp_backup"
+            android:textColor="@color/xai_ink"
+            android:textSize="16sp"
+            app:backgroundTint="@android:color/transparent"
+            app:icon="@drawable/ic_export"
+            app:iconGravity="start"
+            app:iconPadding="16dp"
+            app:iconSize="22dp"
+            app:iconTint="@color/xai_ink"
+            app:rippleColor="@color/press_ripple_none" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginStart="54dp"
+            android:background="@color/xai_hairline" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/importRpBackupButton"
+            style="@style/Widget.Grokion.Button.Text"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="start|center_vertical"
+            android:minHeight="56dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="@string/settings_import_rp_backup"
+            android:textColor="@color/xai_ink"
+            android:textSize="16sp"
+            app:backgroundTint="@android:color/transparent"
+            app:icon="@drawable/ic_import"
+            app:iconGravity="start"
+            app:iconPadding="16dp"
+            app:iconSize="22dp"
+            app:iconTint="@color/xai_ink"
+            app:rippleColor="@color/press_ripple_none" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginStart="54dp"
+            android:background="@color/xai_hairline" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/helpButton"
             style="@style/Widget.Grokion.Button.Text"
             android:layout_width="match_parent"
