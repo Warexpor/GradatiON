@@ -1,0 +1,4 @@
+GradatiON 3.2.1.
+- Roleplay backup: export everything to one ZIP that survives uninstall, import it back anywhere.
+- Main Chat: Continue on a finished reply, single-message Delete, hand edits keep a branch.
+- Fixes: leaving mid-stream saves the reply, faster roleplay list, no ghost transcript between chats, smoother jump to bottom, and a Continue that keeps the provider cache.

@@ -2160,6 +2160,9 @@ class ChatFragment : Fragment(R.layout.fragment_chat), OnKeyboardShortcutListene
     private var followPending = false
 
     private fun followStreamingEdge() {
+        // The adapter's final-swap callback can land after this view is gone (the reader
+        // left exactly as the reply landed); there is no edge left to follow then.
+        if (!isAdded || view == null) return
         if (!followStream || listDragging || followPending) return
         if (!Motion.areAnimationsEnabled(requireContext())) {
             followPending = true

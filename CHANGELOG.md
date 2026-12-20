@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.2.1 — 2026-12-20
+
+A roleplay backup that survives uninstalling the app, Continue in main Chat, and a fix round from phone testing. Installs over 3.2.0 and keeps your chats.
+
+### Added
+- Settings > Data & privacy can export your whole roleplay library to one ZIP file you save anywhere on the phone: characters with portraits and wallpapers, lorebooks, personas, scene photos, and one readable file per roleplay chat with its facts, swipe versions, branches, pin and unsent draft. No API keys are in it. Importing it back restores everything after a wipe or a reinstall. Characters and lorebooks merge in place; chats arrive as new copies, so importing twice duplicates chats by design.
+- Main Chat gained Continue: with nothing typed and a finished reply showing, the send button carries the reply on in a new bubble. Single-message Delete arrived in main Chat too, with the same "this and everything after" choice as roleplay.
+
+### Fixed
+- Leaving a chat while a reply streams no longer cancels the turn. The reply finishes, saves, and is waiting in History; Stop still stops it. Leaving at the exact moment a reply lands could also crash; it cannot now.
+- Roleplay's character list no longer takes ages on first load in a long chat history.
+- Opening one chat after another could flash the previous chat's transcript. The jump-to-bottom button now glides to the end of a long chat instead of snapping.
+- Hand-editing the newest reply in main Chat now keeps the old wording as a branch you can flip back to, like roleplay versions.
+- The Memory panel tile now says "Facts paused" when auto facts are off for the chat or globally.
+- Roleplay Continue no longer changes the system prompt for that one turn, so the provider's prompt cache survives a Continue instead of re-reading the whole conversation.
+
 ## 3.2.0 — 2026-10-17
 
 Roleplay branches, imported character cards, a faster launch, a new launcher icon and a 30-bug cleanup. Installs over 3.1.1 and keeps your chats.

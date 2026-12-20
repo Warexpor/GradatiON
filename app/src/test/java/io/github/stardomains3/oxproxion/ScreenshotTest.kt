@@ -1321,7 +1321,10 @@ class ScreenshotTest : ScreenshotHarness() {
         idle()
         val reply = vm.chatMessages.value.orEmpty().last()
         org.junit.Assert.assertEquals("assistant", reply.role)
-        org.junit.Assert.assertTrue(vm.getMessageText(reply.content).contains("demo model"))
+        // The demo rotates its two ask scripts between turns (see DemoModel.reply), so
+        // either script's opening proves a real demo reply arrived.
+        val replyText = vm.getMessageText(reply.content)
+        org.junit.Assert.assertTrue(replyText.contains("demo model") || replyText.contains("Good question."))
         org.junit.Assert.assertFalse("thinking came through", reply.reasoning.isNullOrBlank())
         snap(root(a), "chat_demo_reply_dark")
     }
