@@ -5436,17 +5436,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         // later, on the prep job, so the URI has to be taken now or the bubble cannot open it.
         val capturedImageUri = if (imageUrl != null) pendingUserImageUri else null
         val parsed = rpDelegate.parseSendText(rawText)
-        // A reminder is a scene note, not the user's next line. Continue stays its own instruction.
+        // A reminder is a scene note, not the user's next line. On a Continue it rides in the
+        // hidden tail turn with the direction; the system prompt stays what the last turn
+        // sent, so the provider prompt cache survives the beat.
         val scene = parsed.reminder?.takeIf { it.isNotBlank() }?.let(RpPromptEngine::sceneNote)
-        val extraInstruction = if (continueBeat) {
-            listOfNotNull(RpPromptEngine.CONTINUE_DIRECTION, scene).joinToString("\n").ifBlank { null }
-        } else {
-            scene
-        }
+        // The scene note rides in the tail turn on a blank Continue (below); anywhere else it
+        // stays a system instruction, exactly as a normal send sends it.
+        val extraInstruction = if (continueBeat && parsed.userText.isBlank()) null else scene
         val app = getApplication<Application>()
         // Reminder-only sends still need a visible user beat so the model has a turn to answer.
         val userText = when {
-            continueBeat && parsed.userText.isBlank() -> RpPromptEngine.CONTINUE_USER_TURN
+            continueBeat && parsed.userText.isBlank() -> RpPromptEngine.continueTurn(scene)
             parsed.userText.isNotBlank() -> parsed.userText
             !parsed.reminder.isNullOrBlank() -> app.getString(R.string.rp_reminder_continue)
             imageUrl != null -> ""
@@ -5653,7 +5653,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val systemPrompt = rpDelegate.buildSystemPrompt(
                     character = rpDelegate.getActiveCharacter(),
-                    extraInstruction = if (continuing) RpPromptEngine.CONTINUE_DIRECTION else null,
+                    // A redone Continue carries its direction in the hidden tail turn below,
+                    // not the system prompt, so the cached prefix survives the redo too.
                     loreScan = rpLoreScan(rewrite.orEmpty(), focus = RpRewrite.loreFocus(focusedReply, preceding)),
                     definitionCap = rpDefinitionCap(),
                     facts = currentRpFacts()
@@ -5663,7 +5664,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 pendingRpSwipeAppend = true
-                resendExistingPrompt(lastUserIndex, systemPrompt, rewriteTurns)
+                resendExistingPrompt(
+                    lastUserIndex,
+                    systemPrompt,
+                    if (continuing) {
+                        listOf(FlexibleMessage(role = "user", content = JsonPrimitive(RpPromptEngine.continueTurn())))
+                    } else {
+                        rewriteTurns
+                    },
+                )
             } catch (e: CancellationException) {
                 _isAwaitingResponse.value = false
                 throw e
@@ -5801,8 +5810,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (!fresh) {
                     request.add(FlexibleMessage(role = "user", content = JsonPrimitive(RpPromptEngine.rewriteDirective(note))))
                 } else if (request.lastOrNull()?.role != "user") {
-                    // The reply carried on the one before it (a Continue): carry that on again.
-                    request.add(FlexibleMessage(role = "user", content = JsonPrimitive(RpPromptEngine.CONTINUE_USER_TURN)))
+                    // The reply carried on the one before it (a Continue): carry that on again,
+                    // direction in the tail turn so the system prompt stays cache-stable.
+                    request.add(FlexibleMessage(role = "user", content = JsonPrimitive(RpPromptEngine.continueTurn())))
                 }
                 if (epoch != sessionEpoch) return@launch
                 val rewritten = completeContent(

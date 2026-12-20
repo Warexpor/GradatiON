@@ -11,7 +11,10 @@ object RpPromptEngine {
 
     /**
      * Instruction for a "continue" beat. The reply is its own bubble, but the model reads it
-     * joined onto the last one, so it has to start where that message ends.
+     * joined onto the last one, so it has to start where that message ends. It rides in the
+     * hidden tail turn ([continueTurn]), never in the system prompt: a system prompt that
+     * changes only for Continue breaks the provider prefix cache for the whole request,
+     * while the same words at the tail leave the cached prefix byte-identical.
      */
     const val CONTINUE_DIRECTION =
         "The user tapped Continue. Carry on your last message seamlessly from exactly where it ends: " +
@@ -50,6 +53,16 @@ object RpPromptEngine {
      */
     const val CONTINUE_USER_TURN =
         "Continue your last message from exactly where it stopped. Write only what comes next."
+
+    /**
+     * The hidden user turn for Continue: [CONTINUE_DIRECTION], an optional scene note, and
+     * [CONTINUE_USER_TURN] last, closest to the generation it asks for. Sent only at the tail
+     * of the request and never shown, so the system prompt (and the provider cache keyed on
+     * it) stays exactly what the previous turn sent.
+     */
+    fun continueTurn(sceneNote: String? = null): String =
+        listOfNotNull(CONTINUE_DIRECTION, sceneNote?.takeIf { it.isNotBlank() }, CONTINUE_USER_TURN)
+            .joinToString("\n\n")
 
     /** Wraps a `_(Reminder:)_` so the model does not play it as the user's next line. */
     private const val SCENE_NOTE_BODY = "Scene note, not spoken aloud:\n"
