@@ -2,7 +2,9 @@
 
 ## 3.2.1 — 2026-12-20
 
-A roleplay backup that survives uninstalling the app, Continue in main Chat, and a fix round from phone testing. Installs over 3.2.0 and keeps your chats.
+A roleplay backup that survives uninstalling the app, Continue in main Chat, and a fix round from phone testing.
+
+One important note: 3.2.1 is signed with a replacement key (the original release key could not be found). Android therefore will not install it over 3.2.0 — uninstall the old app first, which removes its chats. Export a roleplay backup in Settings > Data & privacy beforehand if you want your roleplay library back afterwards.
 
 ### Added
 - Settings > Data & privacy can export your whole roleplay library to one ZIP file you save anywhere on the phone: characters with portraits and wallpapers, lorebooks, personas, scene photos, and one readable file per roleplay chat with its facts, swipe versions, branches, pin and unsent draft. No API keys are in it. Importing it back restores everything after a wipe or a reinstall. Characters and lorebooks merge in place; chats arrive as new copies, so importing twice duplicates chats by design.
