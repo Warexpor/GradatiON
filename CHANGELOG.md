@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.2.2 — 2026-12-21
+
+A cleaner, leaner roleplay prompt and turn order that plays well with local RP models and keeps prompt caches intact. Installs over 3.2.1 and keeps your chats.
+
+### Changed
+- Roleplay system prompts no longer prepend the all-caps jailbreak block, taboos list, rigid action/dialogue/action template, or bracketed placeholder lines (`*[what you do]*`, `"[what you say]"`). Turn 1 uses far fewer tokens and local models stop echoing bracketed placeholders or forcing dialogue when silence fits.
+- Character opening greetings now fold into an `Opening Scene` section of the system prompt on the wire, keeping the UI bubble intact while sending strictly `system -> user -> assistant` turn order and keeping the system prefix byte-identical across turns for KV/prompt caching.
+- Roleplay Continue sends a single concise continuation direction without meta-UI wording or duplicate instructions.
+
 ## 3.2.1 — 2026-12-20
 
 A roleplay backup that survives uninstalling the app, Continue in main Chat, and a fix round from phone testing.

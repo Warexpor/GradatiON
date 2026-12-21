@@ -1,0 +1,4 @@
+GradatiON 3.2.2.
+- Roleplay prompt: dropped the hardcoded jailbreak block, taboos list, and bracketed placeholder template for a lean, neutral guidelines block.
+- Wire turn order: opening greetings now fold into the system prompt so requests run system -> user -> assistant while keeping the greeting bubble and prompt cache intact.
+- Continue: tightened to one short non-meta direction.
