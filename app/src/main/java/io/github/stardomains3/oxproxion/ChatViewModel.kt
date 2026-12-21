@@ -2410,8 +2410,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Cap API history; in character RP keep the opening greeting when budget allows. */
-    private fun trimMessagesForApiMemory(messagesForApiRequest: MutableList<FlexibleMessage>) {
+    /** Cap API history; in character RP fold the opening greeting into system so turns start with user. */
+    private fun trimMessagesForApiMemory(
+        messagesForApiRequest: MutableList<FlexibleMessage>,
+        maxLeadingRpGreetingFold: Int = Int.MAX_VALUE,
+    ): Int {
+        var foldedGreeting = 0
+        if (isRpMode() && !sharedPreferencesHelper.isRpLlmMode()) {
+            val folded = RpPromptEngine.foldOpeningGreeting(messagesForApiRequest, maxLeadingRpGreetingFold)
+            if (folded.foldedCount > 0) {
+                messagesForApiRequest.clear()
+                messagesForApiRequest.addAll(folded.messages)
+                foldedGreeting = folded.foldedCount
+            }
+        }
         val memoryCount = sharedPreferencesHelper.getChatMemoryCount()
         val systemMessages = messagesForApiRequest.filter { it.role == "system" }
         val nonSystem = messagesForApiRequest.filter { it.role != "system" }
@@ -2421,16 +2433,29 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (systemChars > 0) lastRpSystemChars = systemChars
             budget = minOf(budget, rpFitCount(nonSystem, systemChars))
         }
-        if (nonSystem.size <= budget) return
+        if (nonSystem.size <= budget) return foldedGreeting
         val recentMessages = RpApiMemory.trimNonSystem(
             nonSystem = nonSystem,
             budget = budget,
-            pinCharacterGreeting = isRpMode() && !sharedPreferencesHelper.isRpLlmMode(),
+            // Opening greeting is already folded into the system prompt above.
+            pinCharacterGreeting = false,
             isAssistant = { it.role == "assistant" }
-        )
+        ).let { kept ->
+            // When trimming lands on an orphaned leading assistant turn and there is still a
+            // user turn ahead of the newest turn, drop that oldest assistant turn so the wire
+            // keeps starting with user (system -> user -> assistant).
+            if (isRpMode() && !sharedPreferencesHelper.isRpLlmMode() &&
+                kept.size >= 3 && kept.first().role == "assistant" && kept[1].role == "user"
+            ) {
+                kept.drop(1)
+            } else {
+                kept
+            }
+        }
         messagesForApiRequest.clear()
         messagesForApiRequest.addAll(systemMessages)
         messagesForApiRequest.addAll(recentMessages)
+        return foldedGreeting
     }
     private val toolRuntime = ChatToolRuntime(object : ChatToolHost {
         override val application: Application get() = getApplication()
@@ -5793,9 +5818,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     .filter { it.role != "system" && !isAssistantPlaceholder(it) }
                 val request = mutableListOf(FlexibleMessage(role = "system", content = JsonPrimitive(systemPrompt)))
                 request.addAll(prefix)
-                trimMessagesForApiMemory(request)
-                // The reply, and the turn before it, stay even when the greeting ate the budget.
-                val pinned = RpApiMemory.pinTail(request, prefix.takeLast(if (fresh) 1 else 2)) { a, b ->
+                val maxFold = if (!fresh && position > 0) position else Int.MAX_VALUE
+                val folded = trimMessagesForApiMemory(request, maxLeadingRpGreetingFold = maxFold)
+                val remainingPrefix = prefix.drop(folded)
+                // The reply, and the turn before it, stay even when history was trimmed.
+                val pinned = RpApiMemory.pinTail(request, remainingPrefix.takeLast(if (fresh) 1 else 2)) { a, b ->
                     a.role == b.role && a.content == b.content
                 }
                 request.clear()

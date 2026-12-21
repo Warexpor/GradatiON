@@ -115,12 +115,17 @@ class RpAutoMemoryTest {
         val note = RpPromptEngine.sceneNote("mention the locket")
         val turns = listOf(
             "user" to RpPromptEngine.CONTINUE_USER_TURN,
+            "user" to RpPromptEngine.continueTurn(),
+            "user" to RpPromptEngine.continueTurn(note),
+            "user" to "The user tapped Continue. Carry on your last message.",
             "user" to note,
             "assistant" to note + "\n\nShe opens it.",
             "assistant" to "The locket is warm."
         )
         val t = RpAutoMemory.transcript(turns, "Mira", "Sam")
         assertFalse(t.contains("Continue your last message"))
+        assertFalse(t.contains("Carry on your last message seamlessly"))
+        assertFalse(t.contains("tapped Continue"))
         assertFalse(t.contains("Scene note"))
         assertTrue(t.contains("She opens it."))
         assertTrue(t.contains("The locket is warm."))

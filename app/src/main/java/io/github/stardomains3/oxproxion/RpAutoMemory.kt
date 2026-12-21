@@ -65,9 +65,10 @@ object RpAutoMemory {
         return t == RpPromptEngine.PHOTO_TURN ||
             t == RpPromptEngine.PHOTO_EARLIER ||
             t == RpPromptEngine.CONTINUE_USER_TURN ||
-            // The full hidden Continue turn (direction, optional scene note, one-liner) starts
-            // with the direction; it is machinery wherever it somehow lands in a transcript.
-            t.startsWith(RpPromptEngine.CONTINUE_DIRECTION) ||
+            // The hidden Continue turn (optional scene note plus direction) ends with the
+            // direction; also match legacy transcripts that opened with "The user tapped Continue.".
+            t.endsWith(RpPromptEngine.CONTINUE_DIRECTION) ||
+            t.startsWith("The user tapped Continue.") ||
             isSceneNote(t) ||
             isRewriteNote(t)
     }

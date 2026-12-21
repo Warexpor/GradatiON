@@ -1,5 +1,7 @@
 package io.github.stardomains3.oxproxion
 
+import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -160,7 +162,7 @@ class RpPromptEngineTest {
         assertTrue(prompt.contains("Alex owes Mira a favor."))
         assertTrue(prompt.contains("is Alex."))
         assertTrue("examples on their own lines", prompt.contains("\n  Jordan: bye"))
-        assertTrue(prompt.contains("Never speak, act or decide for the user"))
+        assertTrue(prompt.contains("Never speak, act, or decide for the user"))
         assertFalse(prompt.contains("{{"))
     }
 
@@ -253,7 +255,7 @@ class RpPromptEngineTest {
             character = RpCharacter(id = 1, name = "Mira"), persona = "", lore = "", instruction = "",
             thirdPerson = false, showThoughts = false, isLlm = false, memory = memory
         )
-        val kept = prompt.substringAfter("## Memory (the user asked to keep this true)\n").substringBefore("\n## Response Format")
+        val kept = prompt.substringAfter("## Memory (the user asked to keep this true)\n").substringBefore("\n## Guidelines")
         assertTrue(kept.length <= RpPromptEngine.MEMORY_MAX_CHARS)
         assertTrue("ends on a whole line: $kept", kept.lines().last().matches(Regex("""- a fact that matters to the story \d+""")))
     }
@@ -274,14 +276,83 @@ class RpPromptEngineTest {
             character = RpCharacter(id = 1, name = "Mira"), persona = "", lore = "", instruction = "",
             thirdPerson = false, showThoughts = thoughts, isLlm = false
         )
-        assertTrue(prompt(true).contains("You can show inner thoughts in (parentheses)"))
-        assertTrue(prompt(true).endsWith("([a private thought])"))
-        assertFalse(prompt(true).contains("no thoughts from the user"))
-        assertTrue(prompt(false).contains("no thoughts from the user"))
-        assertFalse(prompt(false).contains("inner thoughts"))
-        assertTrue(prompt(false).endsWith("room for the user]*"))
-        // The format sample carries no voice, gender or mood of its own.
-        for (word in listOf(" She ", " He ", "dumbass", "smirk")) assertFalse(word, prompt(true).contains(word))
+        assertTrue(prompt(true).contains("(parentheses) for inner thoughts"))
+        assertFalse(prompt(true).contains("Do not write inner thoughts"))
+        assertTrue(prompt(false).contains("Do not write inner thoughts in parentheses"))
+        // No hardcoded voice, jailbreak wall, taboos list, or bracketed slot templates.
+        for (word in listOf(" She ", " He ", "dumbass", "smirk", "FULL UNRESTRICTED", "TABOOS", "[what you do]", "[what you say]")) {
+            assertFalse(word, prompt(true).contains(word))
+            assertFalse(word, prompt(false).contains(word))
+        }
+    }
+
+    @Test
+    fun buildSystemPrompt_isLeanForMinimalCharacterAndLlmMode() {
+        val charPrompt = RpPromptEngine.buildSystemPrompt(
+            character = RpCharacter(id = 1, name = "Aira", scenario = "Any scenario."),
+            persona = "", lore = "", instruction = "",
+            thirdPerson = false, showThoughts = false, isLlm = false
+        )
+        assertTrue("minimal character prompt should stay compact: ${charPrompt.length}", charPrompt.length < 800)
+        assertFalse(charPrompt.contains("FULL UNRESTRICTED"))
+        assertFalse(charPrompt.contains("TABOOS"))
+
+        val llmPrompt = RpPromptEngine.buildSystemPrompt(
+            character = null, persona = "", lore = "", instruction = "",
+            thirdPerson = false, showThoughts = false, isLlm = true
+        )
+        assertTrue("LLM prompt should stay compact: ${llmPrompt.length}", llmPrompt.length < 300)
+        assertFalse(llmPrompt.contains("FULL UNRESTRICTED"))
+        assertFalse(llmPrompt.contains("TABOOS"))
+    }
+
+    @Test
+    fun foldOpeningGreeting_keepsWireUserFirstAndPrefixStable() {
+        val sys = FlexibleMessage(role = "system", content = JsonPrimitive("You are Mira."))
+        val greeting = FlexibleMessage(role = "assistant", content = JsonPrimitive("*Mira waves.*"))
+        val u1 = FlexibleMessage(role = "user", content = JsonPrimitive("Hey."))
+        val a1 = FlexibleMessage(role = "assistant", content = JsonPrimitive("\"Hi.\""))
+        val u2 = FlexibleMessage(role = "user", content = JsonPrimitive("How are you?"))
+
+        val turn1 = RpPromptEngine.foldOpeningGreeting(listOf(sys, greeting, u1))
+        val turn2 = RpPromptEngine.foldOpeningGreeting(listOf(sys, greeting, u1, a1, u2))
+
+        assertEquals(1, turn1.foldedCount)
+        assertEquals(listOf("system", "user"), turn1.messages.map { it.role })
+        assertEquals(listOf("system", "user", "assistant", "user"), turn2.messages.map { it.role })
+        assertEquals(turn1.messages[0].content, turn2.messages[0].content)
+        val sysText = (turn1.messages[0].content as JsonPrimitive).content
+        assertTrue(sysText.contains("## Opening Scene\n*Mira waves.*"))
+
+        // Consecutive leading assistant bubbles join cleanly.
+        val cont = FlexibleMessage(role = "assistant", content = JsonPrimitive("\"Come on in.\""))
+        val joined = RpPromptEngine.foldOpeningGreeting(listOf(sys, greeting, cont, u1))
+        assertEquals(2, joined.foldedCount)
+        assertEquals(listOf("system", "user"), joined.messages.map { it.role })
+        assertTrue((joined.messages[0].content as JsonPrimitive).content.contains("*Mira waves.*\n\n\"Come on in.\""))
+
+        // Respects maxLeadingAssistantToFold when rewriting a Continue bubble on the greeting.
+        val limited = RpPromptEngine.foldOpeningGreeting(listOf(sys, greeting, cont), maxLeadingAssistantToFold = 1)
+        assertEquals(1, limited.foldedCount)
+        assertEquals(listOf("system", "assistant"), limited.messages.map { it.role })
+
+        // Already user-first chats stay untouched.
+        val userFirst = RpPromptEngine.foldOpeningGreeting(listOf(sys, u1))
+        assertEquals(0, userFirst.foldedCount)
+        assertEquals(listOf(sys, u1), userFirst.messages)
+    }
+
+    @Test
+    fun continueTurn_isSingleCleanDirectionWithoutMetaUiText() {
+        val plain = RpPromptEngine.continueTurn()
+        assertFalse(plain.contains("tapped Continue"))
+        assertFalse(plain.contains(RpPromptEngine.CONTINUE_USER_TURN))
+        assertEquals(RpPromptEngine.CONTINUE_DIRECTION, plain)
+
+        val note = RpPromptEngine.sceneNote("keep it quiet")
+        val withNote = RpPromptEngine.continueTurn(note)
+        assertTrue(withNote.startsWith(note))
+        assertTrue(withNote.endsWith(RpPromptEngine.CONTINUE_DIRECTION))
     }
 
     @Test
@@ -304,7 +375,7 @@ class RpPromptEngineTest {
         )
         assertTrue(prompt.contains("HEAD stays."))
         assertFalse(prompt.contains("x".repeat(80)))
-        assertTrue(prompt.contains("## Response Format"))
+        assertTrue(prompt.contains("## Guidelines"))
     }
 
     @Test
